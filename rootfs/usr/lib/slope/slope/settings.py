@@ -15,7 +15,7 @@ gi.require_foreign("cairo")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 from . import art  # noqa: E402
-from .common import load_settings, logout, run_quiet, save_settings, spawn  # noqa: E402
+from .common import load_settings, logout, run_quiet, spawn, update_setting  # noqa: E402
 
 VERSION = "1.3"
 CODENAME = "Glacier"
@@ -281,28 +281,49 @@ class ForceQuitWindow(Gtk.Window):
         btn = Gtk.Button(label="Force Quit")
         btn.get_style_context().add_class("destructive-action")
         btn.connect("clicked", self._kill)
+        self.btn = btn
+        tv.get_selection().connect("changed", lambda s: btn.set_sensitive(s.get_selected()[1] is not None))
+        tv.connect("row-activated", lambda *_: self._kill())
         bb.pack_end(btn, False, False, 0)
         box.pack_start(bb, False, False, 0)
-        screen = Wnck.Screen.get_default()
-        screen.force_update()
-        seen = set()
-        from .common import AppIndex, friendly_name
-        idx = AppIndex()
-        for w in screen.get_windows():
+        self.Wnck = Wnck
+        self.screen = Wnck.Screen.get_default()
+        self.screen.force_update()
+        from .common import AppIndex
+        self.idx = AppIndex()
+        self._fill()
+        # keep the list current while it is open
+        self.screen.connect("window-opened", lambda *_: GLib.idle_add(self._fill))
+        self.screen.connect("window-closed", lambda *_: GLib.idle_add(self._fill))
+        self.connect("destroy", Gtk.main_quit)
+        self.show_all()
+        btn.set_sensitive(tv.get_selection().get_selected()[1] is not None)
+        self.present()
+
+    def _fill(self):
+        from .common import friendly_name
+        Wnck = self.Wnck
+        model, it = self.tv.get_selection().get_selected()
+        keep = model[it][2] if it is not None else None
+        self.store.clear()
+        seen = {os.getpid()}
+        for w in self.screen.get_windows():
             if w.get_window_type() not in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG):
                 continue
-            if (w.get_class_group_name() or "").startswith("Slope"):
+            # the desktop itself (top bar, Dock, Launchpad...) is not an app to quit;
+            # Slope's own apps (Browser, Files, Terminal...) are
+            if (w.get_class_group_name() or "") in ("Slope", "Slope-forcequit"):
                 continue
             pid = w.get_pid()
             if not pid or pid in seen:
                 continue
             seen.add(pid)
-            info = idx.match(w.get_class_group_name(), w.get_class_instance_name())
+            info = self.idx.match(w.get_class_group_name(), w.get_class_instance_name())
             name = friendly_name(info) if info else (w.get_class_group_name() or w.get_name())
-            icon = w.get_mini_icon()
-            self.store.append([icon, name, pid])
-        self.connect("destroy", Gtk.main_quit)
-        self.show_all()
+            row_it = self.store.append([w.get_mini_icon(), name, pid])
+            if pid == keep:
+                self.tv.get_selection().select_iter(row_it)
+        return False
 
     def _kill(self, *_):
         model, it = self.tv.get_selection().get_selected()
@@ -359,8 +380,10 @@ class SettingsWindow(Gtk.Window):
         self.stack.add_titled(sw, name, title)
 
     def _save(self, key, value):
+        # only this key: the Dock, the top bar and other apps change the same
+        # file while this window is open, and must not be overwritten
         self.s[key] = value
-        save_settings(self.s)
+        update_setting(key, value)
 
     # -- pages -------------------------------------------------------------
     def _appearance(self):
