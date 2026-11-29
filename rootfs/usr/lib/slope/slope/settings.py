@@ -981,25 +981,171 @@ class SettingsWindow(Gtk.Window):
             sw.set_active(self.s.get(key, False))
             sw.connect("notify::active", lambda w, p, k=key: self._save(k, w.get_active()))
             v.pack_start(row(label, sw), False, False, 0)
+
+        # -- the date and time themselves (systemd-timedated; it asks for the
+        #    administrator password through the session's polkit agent)
+        v.pack_start(Gtk.Separator(), False, False, 6)
+        v.pack_start(heading("Date & Time"), False, False, 0)
+        now_lbl = Gtk.Label(xalign=0)
+        v.pack_start(now_lbl, False, False, 0)
+        status = Gtk.Label(xalign=0)
+        status.set_line_wrap(True)
+        status.get_style_context().add_class("dim-label")
+
+        def timedatectl(args, done=None, ok_text=None):
+            """Run timedatectl without freezing the window; report how it went."""
+            import subprocess
+            import threading
+            status.set_markup("<small>Working…</small>")
+
+            def work():
+                try:
+                    r = subprocess.run(["timedatectl"] + args, capture_output=True, text=True, timeout=120)
+                    err = "" if r.returncode == 0 else (r.stderr.strip() or "timedatectl failed")
+                except (OSError, subprocess.SubprocessError) as e:
+                    err = str(e)
+                GLib.idle_add(finish, err)
+
+            def finish(err):
+                time.tzset()
+                if err:
+                    status.set_markup("<small>Couldn't change it: %s</small>" % GLib.markup_escape_text(err))
+                else:
+                    status.set_markup("<small>%s</small>" % GLib.markup_escape_text(ok_text or "Done."))
+                tick()
+                if done:
+                    done(not err)
+                return False
+            threading.Thread(target=work, daemon=True).start()
+
+        auto = Gtk.Switch()
+        ntp = run_quiet(["timedatectl", "show", "-p", "NTP", "--value"]).strip() == "yes"
+        auto.set_active(ntp)
+        v.pack_start(row("Set date and time automatically", auto), False, False, 0)
+        anote = Gtk.Label(xalign=0)
+        anote.set_line_wrap(True)
+        anote.set_markup("<small>Uses the internet time servers. Turn it off to set the date and time "
+                         "yourself.</small>")
+        anote.get_style_context().add_class("dim-label")
+        v.pack_start(anote, False, False, 0)
+
+        # manual date and time
+        manual = Gtk.Box(spacing=8)
+        cal = Gtk.Calendar()
+        date_btn = Gtk.MenuButton()
+        pop = Gtk.Popover()
+        cal.show()
+        pop.add(cal)
+        date_btn.set_popover(pop)
+        hour = Gtk.SpinButton.new_with_range(0, 23, 1)
+        minute = Gtk.SpinButton.new_with_range(0, 59, 1)
+        for sb in (hour, minute):
+            sb.set_wrap(True)
+            sb.set_width_chars(2)
+            sb.connect("output", lambda s: (s.set_text("%02d" % s.get_value_as_int()), True)[1])
+
+        def show_date(*_):
+            y, m, d = cal.get_date()
+            date_btn.set_label(time.strftime("%-d %B %Y", (y, m + 1, d, 0, 0, 0, 0, 1, -1)))
+        cal.connect("day-selected", show_date)
+        cal.connect("day-selected-double-click", lambda *_: pop.popdown())
+
+        def load_now():
+            lt = time.localtime()
+            cal.select_month(lt.tm_mon - 1, lt.tm_year)
+            cal.select_day(lt.tm_mday)
+            hour.set_value(lt.tm_hour)
+            minute.set_value(lt.tm_min)
+            show_date()
+        load_now()
+        set_btn = Gtk.Button(label="Set")
+
+        def set_time(*_):
+            y, m, d = cal.get_date()
+            stamp = "%04d-%02d-%02d %02d:%02d:00" % (y, m + 1, d, hour.get_value_as_int(), minute.get_value_as_int())
+            timedatectl(["set-time", stamp], ok_text="The date and time are set.")
+        set_btn.connect("clicked", set_time)
+        manual.pack_start(date_btn, False, False, 0)
+        manual.pack_start(hour, False, False, 0)
+        manual.pack_start(Gtk.Label(label=":"), False, False, 0)
+        manual.pack_start(minute, False, False, 0)
+        manual.pack_start(set_btn, False, False, 0)
+        mrow = row("Date and time", manual)
+        v.pack_start(mrow, False, False, 0)
+        mrow.set_sensitive(not ntp)
+
+        def auto_changed(sw, _p):
+            on = sw.get_active()
+            mrow.set_sensitive(not on)
+
+            def done(ok):
+                if not ok:      # put the switch back the way the system has it
+                    real = run_quiet(["timedatectl", "show", "-p", "NTP", "--value"]).strip() == "yes"
+                    sw.handler_block_by_func(auto_changed)
+                    sw.set_active(real)
+                    sw.handler_unblock_by_func(auto_changed)
+                    mrow.set_sensitive(not real)
+                elif not on:
+                    load_now()
+            timedatectl(["set-ntp", "true" if on else "false"], done,
+                        "The clock is set automatically." if on else "You can set the date and time now.")
+        auto.connect("notify::active", auto_changed)
+
+        def tick():
+            now_lbl.set_markup("<span size='large'>%s</span>" % GLib.markup_escape_text(
+                time.strftime("%A, %-d %B %Y   %H:%M:%S")))
+            return True
+        tick()
+        src = GLib.timeout_add_seconds(1, tick)
+        now_lbl.connect("destroy", lambda *_: GLib.source_remove(src))
+
+        # -- time zone
         v.pack_start(Gtk.Separator(), False, False, 6)
         v.pack_start(heading("Time Zone"), False, False, 0)
-        tz = run_quiet(["timedatectl", "show", "-p", "Timezone", "--value"]).strip() or time.tzname[0]
+        tz = run_quiet(["timedatectl", "show", "-p", "Timezone", "--value"]).strip()
+        if not tz:      # timedated not answering: read the system's own link
+            real = os.path.realpath("/etc/localtime")
+            tz = real.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in real else time.tzname[0]
         combo = Gtk.ComboBoxText.new_with_entry()
         zones = []
         try:
             zones = run_quiet(["timedatectl", "list-timezones"], timeout=5).split()
         except Exception:
             pass
+        if not zones:
+            try:
+                with open("/usr/share/zoneinfo/tzdata.zi") as f:
+                    zones = sorted({ln.split()[1] for ln in f if ln.startswith("Z ")} | {"UTC"})
+            except (OSError, IndexError):
+                pass
         for z in zones:
             combo.append(z, z)
         combo.get_child().set_text(tz)
+        # type a city: suggestions as you type
+        store = Gtk.ListStore(str)
+        for z in zones:
+            store.append([z])
+        comp = Gtk.EntryCompletion()
+        comp.set_model(store)
+        comp.set_text_column(0)
+        comp.set_match_func(lambda c, key, it, *_: key.lower().replace(" ", "_") in store[it][0].lower(), None)
+        combo.get_child().set_completion(comp)
         apply = Gtk.Button(label="Set Time Zone")
-        apply.connect("clicked", lambda *_: spawn(["pkexec", "timedatectl", "set-timezone",
-                                                   combo.get_child().get_text()]))
+
+        def set_zone(*_):
+            z = combo.get_child().get_text().strip()
+            if zones and z not in zones:
+                status.set_markup("<small>“%s” is not a time zone. Pick one from the list, for example "
+                                  "Europe/Budapest.</small>" % GLib.markup_escape_text(z))
+                return
+            timedatectl(["set-timezone", z], ok_text="The time zone is %s now." % z)
+        apply.connect("clicked", set_zone)
+        combo.get_child().connect("activate", set_zone)
         hb = Gtk.Box(spacing=8)
         hb.pack_start(combo, True, True, 0)
         hb.pack_start(apply, False, False, 0)
         v.pack_start(hb, False, False, 0)
+        v.pack_start(status, False, False, 0)
         return v
 
     def _shortcuts(self):

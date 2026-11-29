@@ -393,6 +393,11 @@ class Panel(Gtk.Window):
             new_items = [cmd_item(label, cb=run) for label, run in actions]
             if not any(label == "New Tab" for label, _r in actions):
                 new_items.append(cmd_item("New Tab", "⌃T", cb=lambda: send_keys("ctrl+t")))
+        elif group is not None and group.appinfo is not None:
+            # many apps have no Ctrl+N (Calculator, Preview, Sound...): start the
+            # app again, like the Dock's New Window -- that opens a new window
+            new_items = [cmd_item("New Window", cb=lambda: self.apps.launch(group)),
+                         cmd_item("New Tab", "⌃T", cb=lambda: send_keys("ctrl+t"))]
         else:
             new_items = [cmd_item("New Window", "⌃N", cb=lambda: send_keys("ctrl+n")),
                          cmd_item("New Tab", "⌃T", cb=lambda: send_keys("ctrl+t"))]
@@ -536,6 +541,16 @@ class Panel(Gtk.Window):
         GLib.timeout_add_seconds(5, self._refresh_volume_icon)
 
     def _tick(self):
+        # follow a time zone change (System Settings > Date & Time) at once:
+        # the C library only reads /etc/localtime again when asked to
+        try:
+            st = os.stat("/etc/localtime")
+            key = (st.st_ino, st.st_mtime, os.path.realpath("/etc/localtime"))
+        except OSError:
+            key = None
+        if key != getattr(self, "_tz_key", key):
+            time.tzset()
+        self._tz_key = key
         s = self.shell.settings
         fmt = ""
         if s.get("clock_show_date", True):
