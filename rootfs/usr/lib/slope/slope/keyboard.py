@@ -168,6 +168,8 @@ def catalog():
                         cat[lm.group(1)][1].append((m.group(1), lm.group(2).strip()))
     except OSError:
         pass
+    # "A user-defined custom Layout" is only a slot for a hand-made file
+    cat.pop("custom", None)
     _catalog = cat
     return cat
 
