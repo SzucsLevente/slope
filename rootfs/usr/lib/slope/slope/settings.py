@@ -1005,8 +1005,9 @@ class SettingsWindow(Gtk.Window):
             sw.connect("notify::active", lambda w, p, k=key: self._save(k, w.get_active()))
             v.pack_start(row(label, sw), False, False, 0)
 
-        # -- the date and time themselves (systemd-timedated; it asks for the
-        #    administrator password through the session's polkit agent)
+        # -- the date and time themselves: small root helpers started through
+        #    pkexec, like the App Store (org.slope.datetime.*).  The time zone
+        #    needs no password; the clock asks once and remembers it a while.
         v.pack_start(Gtk.Separator(), False, False, 6)
         v.pack_start(heading("Date & Time"), False, False, 0)
         now_lbl = Gtk.Label(xalign=0)
@@ -1016,15 +1017,29 @@ class SettingsWindow(Gtk.Window):
         status.get_style_context().add_class("dim-label")
 
         def timedatectl(args, done=None, ok_text=None):
-            """Run timedatectl without freezing the window; report how it went."""
+            """Change the clock as administrator without freezing the window;
+            report how it went.  args: ["set-timezone", zone], ["set-ntp", "true"|"false"]
+            or ["set-time", "YYYY-MM-DD HH:MM:SS"]."""
             import subprocess
             import threading
+            if args[0] == "set-timezone":
+                argv = ["pkexec", "/usr/lib/slope/slope-set-timezone", args[1]]
+            elif args[0] == "set-ntp":
+                argv = ["pkexec", "/usr/lib/slope/slope-set-time", "ntp", "on" if args[1] == "true" else "off"]
+            else:
+                argv = ["pkexec", "/usr/lib/slope/slope-set-time", "time", args[1]]
             status.set_markup("<small>Working…</small>")
 
             def work():
                 try:
-                    r = subprocess.run(["timedatectl"] + args, capture_output=True, text=True, timeout=120)
-                    err = "" if r.returncode == 0 else (r.stderr.strip() or "timedatectl failed")
+                    r = subprocess.run(argv, capture_output=True, text=True, timeout=300,
+                                       stdin=subprocess.DEVNULL)
+                    if r.returncode == 0:
+                        err = ""
+                    elif r.returncode in (126, 127) and not r.stderr.strip().startswith(("Failed", "Could")):
+                        err = "the password was not accepted, or the password window was closed."
+                    else:
+                        err = r.stderr.strip() or "it failed (code %d)" % r.returncode
                 except (OSError, subprocess.SubprocessError) as e:
                     err = str(e)
                 GLib.idle_add(finish, err)
@@ -1161,7 +1176,8 @@ class SettingsWindow(Gtk.Window):
                 status.set_markup("<small>“%s” is not a time zone. Pick one from the list, for example "
                                   "Europe/Budapest.</small>" % GLib.markup_escape_text(z))
                 return
-            timedatectl(["set-timezone", z], ok_text="The time zone is %s now." % z)
+            timedatectl(["set-timezone", z], lambda ok: ok and load_now(),
+                        "The time zone is %s now." % z)
         apply.connect("clicked", set_zone)
         combo.get_child().connect("activate", set_zone)
         hb = Gtk.Box(spacing=8)

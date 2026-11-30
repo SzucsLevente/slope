@@ -1,0 +1,20 @@
+#!/bin/sh
+# Slope: set the clock or turn internet time on/off (System Settings > Date &
+# Time), run through pkexec (org.slope.datetime.set).
+#   slope-set-time ntp on|off
+#   slope-set-time time "YYYY-MM-DD HH:MM:SS"
+case "$1" in
+  ntp)
+    case "$2" in
+      on) exec timedatectl set-ntp true ;;
+      off) exec timedatectl set-ntp false ;;
+    esac ;;
+  time)
+    if printf '%s' "$2" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(:[0-9]{2})?$'; then
+      # automatic time would put the clock straight back
+      timedatectl set-ntp false 2>/dev/null
+      exec timedatectl set-time "$2"
+    fi ;;
+esac
+echo "usage: slope-set-time ntp on|off | time 'YYYY-MM-DD HH:MM:SS'" >&2
+exit 2

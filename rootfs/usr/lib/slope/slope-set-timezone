@@ -1,0 +1,13 @@
+#!/bin/sh
+# Slope: set the system time zone (System Settings > Date & Time), run through
+# pkexec (org.slope.datetime.timezone).  Only real zones are accepted.
+zone="$1"
+case "$zone" in
+  ""|*..*|/*|*/) echo "not a time zone: $zone" >&2; exit 2 ;;
+esac
+if ! printf '%s' "$zone" | grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' || \
+   [ ! -f "/usr/share/zoneinfo/$zone" ]; then
+  echo "not a time zone: $zone" >&2
+  exit 2
+fi
+exec timedatectl set-timezone "$zone"
