@@ -818,32 +818,44 @@ class SettingsWindow(Gtk.Window):
         return v
 
     def _haptic_section(self, v):
-        """Force Touch click feedback (MacBookPro12,1 with bcm5974_haptic)."""
+        """Force Touch (MacBookPro12,1 with bcm5974_haptic), like a Mac:
+        a Haptic feedback switch (off = no vibration at all, the click is
+        still counted) and the strength of the click while it is on."""
         from . import haptic
         if not haptic.available():
             return
         import threading
         v.pack_start(Gtk.Separator(), False, False, 6)
         v.pack_start(heading("Force Touch"), False, False, 0)
+        sw = Gtk.Switch()
+        v.pack_start(row("Haptic feedback", sw), False, False, 0)
         cb = Gtk.ComboBoxText()
         for pid, label in haptic.PRESETS:
-            cb.append(pid, label)
+            if pid != "off":
+                cb.append(pid, label)
         cur = haptic.current()
         if cur == "custom":
             cb.append("custom", "Custom (set with ft-haptic)")
-        cb.set_active_id(cur)
-        v.pack_start(row("Click feedback", cb), False, False, 0)
+        # the strength to come back to when feedback is switched on again
+        strength = cur if cur != "off" else self.s.get("haptic_click", "factory")
+        cb.set_active_id(strength)
+        sw.set_active(cur != "off")
+        crow = row("Click", cb)
+        crow.set_sensitive(cur != "off")
+        v.pack_start(crow, False, False, 0)
         note = Gtk.Label(xalign=0)
         note.set_line_wrap(True)
-        note.set_markup("<small>How the click feels. Off: the trackpad still clicks, silently. "
-                        "Standard is the trackpad's own click.</small>")
         note.get_style_context().add_class("dim-label")
         v.pack_start(note, False, False, 0)
+
+        def explain():
+            note.set_markup("<small>Off: the trackpad doesn't vibrate at all, not even when you click; "
+                            "the click still works. Standard is the trackpad's own click.</small>")
+        explain()
 
         # a new feel must be confirmed with a click, like a new screen
         # resolution: if clicking stopped working, it goes back by itself
         bar = Gtk.Box(spacing=8)
-        bar.get_style_context().add_class("slope-confirm")
         msg = Gtk.Label(xalign=0)
         msg.set_line_wrap(True)
         keep = Gtk.Button(label="Keep")
@@ -862,10 +874,16 @@ class SettingsWindow(Gtk.Window):
                 GLib.idle_add(done, err)
             threading.Thread(target=work, daemon=True).start()
 
-        def select(pid):
-            cb.handler_block_by_func(changed)
-            cb.set_active_id(pid)
-            cb.handler_unblock_by_func(changed)
+        def show(preset):
+            """Put the controls in line with preset without triggering them."""
+            sw.handler_block_by_func(switched)
+            cb.handler_block_by_func(picked)
+            sw.set_active(preset != "off")
+            if preset != "off":
+                cb.set_active_id(preset)
+            crow.set_sensitive(preset != "off")
+            cb.handler_unblock_by_func(picked)
+            sw.handler_unblock_by_func(switched)
 
         def stop_timer():
             if state["timer"]:
@@ -878,21 +896,15 @@ class SettingsWindow(Gtk.Window):
                 state["timer"] = None
                 revert()
                 return False
-            msg.set_markup("Can you still click? Click <b>Keep</b> to use this feel. "
-                           "Going back in %d s." % state["left"])
+            msg.set_markup("Can you still click? Click <b>Keep</b> to use this. Going back in %d s."
+                           % state["left"])
             return True
 
         def revert(*_):
             stop_timer()
             bar.hide()
             prev = state["saved"] if state["saved"] != "custom" else "factory"
-            in_thread("apply", prev, lambda err: select(prev) or False)
-
-        def kept(*_):
-            stop_timer()
-            bar.hide()
-            pid = state["pending"]
-            in_thread("save", pid, lambda err: done_saving(pid, err))
+            in_thread("apply", prev, lambda err: show(prev) or False)
 
         def done_saving(pid, err):
             if err:
@@ -900,32 +912,54 @@ class SettingsWindow(Gtk.Window):
                                 % GLib.markup_escape_text(err))
             else:
                 state["saved"] = pid
+                if pid != "off":
+                    self._save("haptic_click", pid)
             return False
+
+        def kept(*_):
+            stop_timer()
+            bar.hide()
+            pid = state["pending"]
+            in_thread("save", pid, lambda err: done_saving(pid, err))
 
         def applied(pid, err):
             if err:
                 note.set_markup("<small>Couldn't change it: %s</small>" % GLib.markup_escape_text(err))
-                select(state["saved"])
+                show(state["saved"])
                 return False
+            explain()
             if pid == "factory":             # the trackpad's own click: nothing to confirm
+                stop_timer()
+                bar.hide()
                 in_thread("save", pid, lambda e: done_saving(pid, e))
                 return False
             state["pending"] = pid
             state["left"] = 15
-            msg.set_markup("Can you still click? Click <b>Keep</b> to use this feel. Going back in 15 s.")
+            msg.set_markup("Can you still click? Click <b>Keep</b> to use this. Going back in 15 s.")
             bar.set_no_show_all(False)
             bar.show_all()
             stop_timer()
             state["timer"] = GLib.timeout_add_seconds(1, tick)
             return False
 
-        def changed(w):
-            pid = w.get_active_id()
-            if pid in (None, "custom"):
-                return
+        def choose(pid):
             in_thread("apply", pid, lambda err: applied(pid, err))
 
-        cb.connect("changed", changed)
+        def switched(w, _p):
+            crow.set_sensitive(w.get_active())
+            if w.get_active():
+                pid = cb.get_active_id()
+                choose(pid if pid not in (None, "custom") else "factory")
+            else:
+                choose("off")
+
+        def picked(w):
+            pid = w.get_active_id()
+            if pid not in (None, "custom") and sw.get_active():
+                choose(pid)
+
+        sw.connect("notify::active", switched)
+        cb.connect("changed", picked)
         keep.connect("clicked", kept)
         back.connect("clicked", revert)
         v.connect("destroy", lambda *_: stop_timer())

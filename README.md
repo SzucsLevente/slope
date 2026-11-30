@@ -160,8 +160,9 @@ machine.
   Slope's own small daemon (`packages/gestures/`) reads the X server's
   touchpad gestures (XInput 2.4).
 - **Force Touch click feedback** on the MacBookPro12,1 (Early 2015, 13"):
-  System Settings → Trackpad & Mouse → Click feedback: Standard, Light, Medium,
-  Firm, or Off (silent clicking). A new feel must be confirmed with a click
+  System Settings → Trackpad & Mouse → Force Touch: a Haptic feedback switch
+  (off = no vibration at all, clicks still count) and the Click strength:
+  Standard, Light, Medium or Firm. A new feel must be confirmed with a click
   within 15 seconds, or it goes back by itself. The driver is
   [Haptic-Slope](https://github.com/SzucsLevente/Haptic-Slope)'s `bcm5974_haptic`
   (`packages/bcm5974-haptic/`), built with DKMS for every kernel; only that
