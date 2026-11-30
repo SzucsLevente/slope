@@ -10,3 +10,7 @@ one when the module is missing, stays with `bcm5974`.
 
 System Settings > Trackpad & Mouse > Click feedback switches the presets
 through `/usr/lib/slope/slope-haptic` (pkexec, `org.slope.haptic`).
+
+`haptic-slope-v0.2.patch` is the same set of fixes for the Haptic-Slope repo
+itself, plus its emulator tests (`test/`). Apply it there with
+`git am haptic-slope-v0.2.patch`.

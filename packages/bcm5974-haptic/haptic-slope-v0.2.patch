@@ -1,0 +1,1130 @@
+From c98b2518f87f7bf97e294b45f620a94d87bd9273 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 22:25:23 +0000
+Subject: [PATCH] v0.2: fix the mode switch, no global blacklist, emulator
+ tests
+
+- bcm5974_haptic: the wellspring mode switch goes to interface 2, as in the
+  stock bcm5974 (USBMSG_TYPE4); it went to the driver's own interface. The
+  host-click and pulse reports follow it (new report_iface parameter).
+  A failed multitouch slot setup is no longer ignored. MODULE_VERSION 0.2.
+- No more "blacklist bcm5974": it took the driver away from every other
+  Mac trackpad too. 60-bcm5974-haptic.rules + bcm5974-haptic-attach move
+  only the MacBookPro12,1 trackpad, and leave it with bcm5974 when this
+  module is missing (a failed hand-over is not retried in a loop).
+- ft-probe.py: watch always skipped the last finger; the mode switch and
+  reports are sent to interface 2, which is claimed for the test too;
+  --report-iface option; restore handles every claimed interface.
+- Makefile: install-files target (udev rule, helper, config, ft-haptic).
+- test/: an emulated trackpad (raw-gadget + dummy_hcd) and an end-to-end
+  test: 27/27 on Ubuntu 26.04's 7.0 kernel, plus the bcm5974 fallback.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CxxA2hd9g4mWvsYe1b39vP
+---
+ 60-bcm5974-haptic.rules      |   8 ++
+ Makefile                     |  10 ++
+ README.md                    |  40 ++++--
+ bcm5974-haptic-attach        |  24 ++++
+ bcm5974-haptic.conf          |  11 +-
+ bcm5974_haptic.c             |  45 ++++--
+ dkms.conf                    |   2 +-
+ ft-probe.py                  | 126 ++++++++++-------
+ test/README.md               |  31 +++++
+ test/dummy_hcd-ep3-int.patch |  18 +++
+ test/fake_trackpad.py        | 191 +++++++++++++++++++++++++
+ test/fallback.sh             |  13 ++
+ test/run_test.py             | 260 +++++++++++++++++++++++++++++++++++
+ 13 files changed, 706 insertions(+), 73 deletions(-)
+ create mode 100644 60-bcm5974-haptic.rules
+ create mode 100755 bcm5974-haptic-attach
+ create mode 100644 test/README.md
+ create mode 100644 test/dummy_hcd-ep3-int.patch
+ create mode 100755 test/fake_trackpad.py
+ create mode 100755 test/fallback.sh
+ create mode 100755 test/run_test.py
+
+diff --git a/60-bcm5974-haptic.rules b/60-bcm5974-haptic.rules
+new file mode 100644
+index 0000000..ff77574
+--- /dev/null
++++ b/60-bcm5974-haptic.rules
+@@ -0,0 +1,8 @@
++# Hand the MacBookPro12,1 (Early 2015) Force Touch trackpad to bcm5974_haptic.
++# Only this trackpad (05ac:0272/0273/0274, the multitouch interface) is moved;
++# every other Mac trackpad stays with bcm5974.  If bcm5974_haptic is not
++# installed for the running kernel, the trackpad simply stays with bcm5974.
++ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", \
++  ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="0272|0273|0274", \
++  ATTR{bInterfaceClass}=="03", ATTR{bInterfaceProtocol}=="02", \
++  DRIVER!="bcm5974_haptic", RUN+="/usr/lib/bcm5974-haptic/attach %k"
+diff --git a/Makefile b/Makefile
+index d4fdd78..f4f4962 100644
+--- a/Makefile
++++ b/Makefile
+@@ -12,3 +12,13 @@ clean:
+ install: all
+ 	install -Dm644 bcm5974_haptic.ko /lib/modules/$(KVER)/extra/bcm5974_haptic.ko
+ 	depmod -a $(KVER)
++	$(MAKE) install-files
++
++# udev hand-over, settings and the ft-haptic tool (DKMS users: run this once)
++install-files:
++	install -Dm755 bcm5974-haptic-attach $(DESTDIR)/usr/lib/bcm5974-haptic/attach
++	install -Dm644 60-bcm5974-haptic.rules $(DESTDIR)/usr/lib/udev/rules.d/60-bcm5974-haptic.rules
++	install -Dm644 bcm5974-haptic.conf $(DESTDIR)/etc/modprobe.d/bcm5974-haptic.conf
++	install -Dm755 ft-haptic $(DESTDIR)/usr/local/bin/ft-haptic
++
++.PHONY: all clean install install-files
+diff --git a/README.md b/README.md
+index ad23c76..2dbc649 100644
+--- a/README.md
++++ b/README.md
+@@ -79,27 +79,31 @@ sudo apt install build-essential linux-headers-$(uname -r) dkms
+ ```
+ 
+ ```bash
+-sudo mkdir -p /usr/src/bcm5974-haptic-0.1
++sudo mkdir -p /usr/src/bcm5974-haptic-0.2
+ ```
+ 
+ ```bash
+-sudo cp bcm5974_haptic.c Makefile dkms.conf /usr/src/bcm5974-haptic-0.1/
++sudo cp bcm5974_haptic.c Makefile dkms.conf /usr/src/bcm5974-haptic-0.2/
+ ```
+ 
+ ```bash
+-sudo dkms install bcm5974-haptic/0.1
++sudo dkms install bcm5974-haptic/0.2
+ ```
+ 
+ ```bash
+-sudo cp bcm5974-haptic.conf /etc/modprobe.d/
++sudo make install-files
+ ```
+ 
+-```bash
+-sudo cp ft-haptic /usr/local/bin/
+-```
++Ez telepíti a `60-bcm5974-haptic.rules` udev-szabályt, a `/usr/lib/bcm5974-haptic/attach`
++segédet, az `/etc/modprobe.d/bcm5974-haptic.conf` beállításfájlt és az `ft-haptic`
++parancsot. A `bcm5974`-et **nem kell tiltólistára tenni**: a szabály csak ezt az egy
++trackpadet adja át a `bcm5974_haptic`-nak, minden más Mac trackpad marad a `bcm5974`-nél,
++és ha a modul hiányzik (például egy új kernelhez még nincs lefordítva), ez a trackpad is.
++
++Indítsd újra a gépet, vagy add át most a trackpadet:
+ 
+ ```bash
+-sudo modprobe -r bcm5974 && sudo modprobe bcm5974_haptic
++sudo udevadm control --reload && sudo udevadm trigger --action=add --subsystem-match=usb
+ ```
+ 
+ A DKMS minden kernelfrissítés után magától újrafordítja a modult.
+@@ -150,15 +154,31 @@ A tartós beállítás az `/etc/modprobe.d/bcm5974-haptic.conf` fájlban van, p
+ ## Eltávolítás
+ 
+ ```bash
+-sudo dkms remove bcm5974-haptic/0.1 --all
++sudo dkms remove bcm5974-haptic/0.2 --all
+ ```
+ 
+ ```bash
+-sudo rm /etc/modprobe.d/bcm5974-haptic.conf
++sudo rm /etc/modprobe.d/bcm5974-haptic.conf /usr/lib/udev/rules.d/60-bcm5974-haptic.rules
+ ```
+ 
+ Utána indítsd újra a gépet.
+ 
++## Tesztelés a MacBook nélkül
++
++A `test/` mappában egy USB-emulátor van, ami a trackpadnek adja ki magát
++(lásd `test/README.md`). Ubuntu 26.04 7.0-s kernelén: 27/27 ellenőrzés sikeres.
++
++## Változások a 0.2-ben
++
++- A wellspring módváltás a 2-es interfésznek megy, ahogy a gyári `bcm5974`-ben
++  (eddig a meghajtó saját interfészének ment, amitől a trackpad el sem indulhatott).
++  A host-click és a rezgés reportja is ide megy (`report_iface` paraméterrel átállítható).
++- Nincs többé `blacklist bcm5974`: az minden más Mac trackpadet is kikapcsolt volna.
++  Helyette udev-szabály adja át csak ezt a trackpadet.
++- `ft-probe.py`: a `watch` mindig kihagyta az utolsó ujjat; a módváltáshoz a 2-es
++  interfészt is lefoglalja; `--report-iface` kapcsoló.
++- Ha a multitouch slotok beállítása nem sikerül, a modul hibát ad (eddig figyelmen kívül hagyta).
++
+ ## Források
+ 
+ - gyári meghajtó: `drivers/input/mouse/bcm5974.c` (Linux)
+diff --git a/bcm5974-haptic-attach b/bcm5974-haptic-attach
+new file mode 100755
+index 0000000..94360f7
+--- /dev/null
++++ b/bcm5974-haptic-attach
+@@ -0,0 +1,24 @@
++#!/bin/sh
++# bcm5974-haptic-attach INTERFACE  (run by 60-bcm5974-haptic.rules)
++# Move one trackpad interface from bcm5974 to bcm5974_haptic, if the module
++# exists for this kernel.  Otherwise leave it alone (bcm5974 keeps working).
++intf="$1"
++case "$intf" in *[!0-9:.-]*|"") exit 0 ;; esac
++[ -e "/sys/bus/usb/devices/$intf" ] || exit 0
++# a hand-over that failed once is not retried until the next boot
++# (handing it back to bcm5974 fires this rule again)
++mark="/run/bcm5974-haptic/failed-$intf"
++[ -e "$mark" ] && exit 0
++modprobe -q bcm5974_haptic 2>/dev/null || exit 0
++[ -d /sys/bus/usb/drivers/bcm5974_haptic ] || exit 0
++[ -e "/sys/bus/usb/drivers/bcm5974_haptic/$intf" ] && exit 0
++if [ -e "/sys/bus/usb/drivers/bcm5974/$intf" ]; then
++  echo "$intf" > /sys/bus/usb/drivers/bcm5974/unbind 2>/dev/null || exit 0
++fi
++if ! echo "$intf" > /sys/bus/usb/drivers/bcm5974_haptic/bind 2>/dev/null; then
++  # could not take it over: give it back to the stock driver
++  mkdir -p /run/bcm5974-haptic && : > "$mark"
++  modprobe -q bcm5974 2>/dev/null
++  echo "$intf" > /sys/bus/usb/drivers/bcm5974/bind 2>/dev/null
++fi
++exit 0
+diff --git a/bcm5974-haptic.conf b/bcm5974-haptic.conf
+index 7333d0b..647e8c6 100644
+--- a/bcm5974-haptic.conf
++++ b/bcm5974-haptic.conf
+@@ -1,8 +1,9 @@
+ # /etc/modprobe.d/bcm5974-haptic.conf
+-# Use bcm5974_haptic instead of the stock driver for the trackpad.
+-blacklist bcm5974
+-
+-# Defaults (can be changed at runtime with ft-haptic or via
+-# /sys/module/bcm5974_haptic/parameters/*):
++# Settings for bcm5974_haptic (MacBookPro12,1 Force Touch trackpad).
++# Do not blacklist bcm5974: other Mac trackpads need it, and
++# 60-bcm5974-haptic.rules moves only this trackpad to bcm5974_haptic.
++#
+ #   haptic_mode: 0 = factory, 1 = custom strength, 2 = haptics off
++# (also changeable at runtime with ft-haptic, or in
++#  /sys/module/bcm5974_haptic/parameters/*)
+ options bcm5974_haptic haptic_mode=0
+diff --git a/bcm5974_haptic.c b/bcm5974_haptic.c
+index 9d01290..2826c3b 100644
+--- a/bcm5974_haptic.c
++++ b/bcm5974_haptic.c
+@@ -21,7 +21,10 @@
+  *   1 = custom    : host click, our own click threshold and pulse strength
+  *   2 = off       : host click, no actuator pulses at all
+  *
+- * This module only binds the MacBookPro12,1 trackpad; blacklist bcm5974.
++ * This module only knows the MacBookPro12,1 trackpad.  Do NOT blacklist
++ * bcm5974 (every other Mac trackpad needs it): 60-bcm5974-haptic.rules
++ * hands just this trackpad over to bcm5974_haptic, and leaves it with
++ * bcm5974 when this module is missing (e.g. not built for a new kernel).
+  */
+ 
+ #include <linux/kernel.h>
+@@ -62,6 +65,7 @@ MODULE_DEVICE_TABLE(usb, bcm5974_table);
+ 
+ MODULE_DESCRIPTION("Apple MacBookPro12,1 Force Touch trackpad driver with haptic control");
+ MODULE_LICENSE("GPL");
++MODULE_VERSION("0.2");
+ 
+ /* ------------------------------------------------------------------ */
+ /* module parameters                                                   */
+@@ -115,6 +119,11 @@ module_param(haptic_xfer, int, 0644);
+ MODULE_PARM_DESC(haptic_xfer,
+ 	"How to send pulses: 0 = auto, 1 = interrupt OUT endpoint, 2 = SET_REPORT(Output)");
+ 
++static int report_iface = -1;
++module_param(report_iface, int, 0644);
++MODULE_PARM_DESC(report_iface,
++	"wIndex (interface) for the host-click and pulse reports; -1 = 2, the trackpad's control interface");
++
+ /* ------------------------------------------------------------------ */
+ /* device layout (wellspring9 / TYPE4)                                 */
+ /* ------------------------------------------------------------------ */
+@@ -129,9 +138,14 @@ MODULE_PARM_DESC(haptic_xfer,
+ #define TP_DELTA		(1 * sizeof(__le16))
+ #define TP_DATALEN		(TP_HEADER + MAX_FINGERS * TP_FSIZE)
+ 
+-/* wellspring mode switch: feature report 0x02, byte 1 */
++/*
++ * wellspring mode switch: feature report 0x02, byte 1.  It is addressed to
++ * interface 2 (USBMSG_TYPE4 in bcm5974.c), not to the interface this driver
++ * binds: sending it to our own interface makes the trackpad refuse to start.
++ */
+ #define UM_SIZE			2
+ #define UM_REQ_VAL		0x302
++#define UM_REQ_IDX		2
+ #define UM_SWITCH_IDX		1
+ #define UM_SWITCH_ON		0x01
+ #define UM_SWITCH_OFF		0x00
+@@ -263,7 +277,7 @@ static void set_abs(struct input_dev *input, unsigned int code,
+ 	input_set_abs_params(input, code, p->min, p->max, fuzz, 0);
+ }
+ 
+-static void setup_events_to_report(struct input_dev *input_dev)
++static int setup_events_to_report(struct input_dev *input_dev)
+ {
+ 	__set_bit(EV_ABS, input_dev->evbit);
+ 
+@@ -282,7 +296,7 @@ static void setup_events_to_report(struct input_dev *input_dev)
+ 	__set_bit(BTN_LEFT, input_dev->keybit);
+ 	__set_bit(INPUT_PROP_BUTTONPAD, input_dev->propbit);
+ 
+-	input_mt_init_slots(input_dev, MAX_FINGERS,
++	return input_mt_init_slots(input_dev, MAX_FINGERS,
+ 		INPUT_MT_POINTER | INPUT_MT_DROP_UNUSED | INPUT_MT_TRACK);
+ }
+ 
+@@ -290,6 +304,13 @@ static void setup_events_to_report(struct input_dev *input_dev)
+ /* haptics                                                             */
+ /* ------------------------------------------------------------------ */
+ 
++static int report_idx(const struct bcm5974 *dev)
++{
++	int idx = READ_ONCE(report_iface);
++
++	return idx >= 0 ? idx : UM_REQ_IDX;
++}
++
+ static int bcm5974_set_host_click(struct bcm5974 *dev, bool on)
+ {
+ 	int ret;
+@@ -301,7 +322,7 @@ static int bcm5974_set_host_click(struct bcm5974 *dev, bool on)
+ 			HID_REQ_SET_REPORT_ID,
+ 			USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+ 			(HID_FEATURE_REPORT + 1) << 8 | HOST_CLICK_REPORT,
+-			dev->ifnum, dev->ctrl_buf, 2, 5000);
++			report_idx(dev), dev->ctrl_buf, 2, 5000);
+ 	if (ret != 2) {
+ 		dev_warn(&dev->intf->dev, "host-click %s failed: %d\n",
+ 			 on ? "on" : "off", ret);
+@@ -340,7 +361,7 @@ static void bcm5974_send_pulse(struct bcm5974 *dev, bool down)
+ 				HID_REQ_SET_REPORT_ID,
+ 				USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+ 				(HID_OUTPUT_REPORT + 1) << 8 | HAPTIC_REPORT,
+-				dev->ifnum, buf, HAPTIC_LEN, 100);
++				report_idx(dev), buf, HAPTIC_LEN, 100);
+ 	}
+ 
+ 	if (ret < 0)
+@@ -520,7 +541,7 @@ static int bcm5974_wellspring_mode(struct bcm5974 *dev, bool on)
+ 	size = usb_control_msg(dev->udev, usb_rcvctrlpipe(dev->udev, 0),
+ 			HID_REQ_GET_REPORT_ID,
+ 			USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+-			UM_REQ_VAL, dev->ifnum, data, UM_SIZE, 5000);
++			UM_REQ_VAL, UM_REQ_IDX, data, UM_SIZE, 5000);
+ 	if (size != UM_SIZE) {
+ 		dev_err(&dev->intf->dev, "could not read from device\n");
+ 		retval = -EIO;
+@@ -532,7 +553,7 @@ static int bcm5974_wellspring_mode(struct bcm5974 *dev, bool on)
+ 	size = usb_control_msg(dev->udev, usb_sndctrlpipe(dev->udev, 0),
+ 			HID_REQ_SET_REPORT_ID,
+ 			USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+-			UM_REQ_VAL, dev->ifnum, data, UM_SIZE, 5000);
++			UM_REQ_VAL, UM_REQ_IDX, data, UM_SIZE, 5000);
+ 	if (size != UM_SIZE) {
+ 		dev_err(&dev->intf->dev, "could not write to device\n");
+ 		retval = -EIO;
+@@ -768,7 +789,9 @@ static int bcm5974_probe(struct usb_interface *iface,
+ 	input_dev->open = bcm5974_open;
+ 	input_dev->close = bcm5974_close;
+ 
+-	setup_events_to_report(input_dev);
++	error = setup_events_to_report(input_dev);
++	if (error)
++		goto err_free_buffer;
+ 
+ 	usb_set_intfdata(iface, dev);
+ 
+@@ -781,8 +804,8 @@ static int bcm5974_probe(struct usb_interface *iface,
+ 	mutex_unlock(&bcm5974_devices_lock);
+ 
+ 	dev_info(&iface->dev,
+-		 "Force Touch trackpad, haptic pulses via %s, haptic_mode=%d\n",
+-		 dev->out_ep ? "interrupt OUT" : "SET_REPORT", haptic_mode);
++		 "Force Touch trackpad on interface %d, haptic pulses via %s, haptic_mode=%d\n",
++		 dev->ifnum, dev->out_ep ? "interrupt OUT" : "SET_REPORT", haptic_mode);
+ 
+ 	return 0;
+ 
+diff --git a/dkms.conf b/dkms.conf
+index 2e7c215..480c94a 100644
+--- a/dkms.conf
++++ b/dkms.conf
+@@ -1,5 +1,5 @@
+ PACKAGE_NAME="bcm5974-haptic"
+-PACKAGE_VERSION="0.1"
++PACKAGE_VERSION="0.2"
+ BUILT_MODULE_NAME[0]="bcm5974_haptic"
+ DEST_MODULE_LOCATION[0]="/extra"
+ MAKE[0]="make KVER=${kernelver}"
+diff --git a/ft-probe.py b/ft-probe.py
+index ab3315e..7ee9498 100755
+--- a/ft-probe.py
++++ b/ft-probe.py
+@@ -54,6 +54,10 @@ TP_BUTTON = 31
+ TP_DATALEN = TP_HEADER + 16 * TP_FSIZE
+ F_TOUCH_MAJOR = 8 * 2
+ F_PRESSURE = 12 * 2
++F_STRUCT = 14 * 2      # struct tp_finger (the 15th word of a block is not part of it)
++# the mode switch goes to interface 2 (USBMSG_TYPE4 in bcm5974.c), not to the
++# trackpad's own interface; the host-click / pulse reports default to it too
++CTRL_IFACE = 2
+ 
+ REQ_GET_REPORT = 0x01
+ REQ_SET_REPORT = 0x09
+@@ -80,7 +84,7 @@ def num(s):
+ 
+ 
+ class Trackpad:
+-    def __init__(self, pid=None):
++    def __init__(self, pid=None, report_iface=None):
+         pids = (pid,) if pid else FORCE_TOUCH_PIDS
+         self.dev = usb.core.find(idVendor=APPLE,
+                                  custom_match=lambda d: d.idProduct in pids)
+@@ -90,12 +94,16 @@ class Trackpad:
+         self.cfg = self.dev.get_active_configuration()
+         self.intf = self._find_tp_interface()
+         self.ifnum = self.intf.bInterfaceNumber
++        numbers = {i.bInterfaceNumber for i in self.cfg}
++        self.ctrl_if = CTRL_IFACE if CTRL_IFACE in numbers else self.ifnum
++        self.report_if = self.ctrl_if if report_iface is None else report_iface
++        self.claimed = []
+         self.out_ep = None
+         for ep in self.intf:
+             if (usb.util.endpoint_direction(ep.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                     and usb.util.endpoint_type(ep.bmAttributes) == usb.util.ENDPOINT_TYPE_INTR):
+                 self.out_ep = ep.bEndpointAddress
+-        self.detached = False
++        self.detached = []
+         self.host_click = False
+ 
+     def _find_tp_interface(self):
+@@ -108,13 +116,24 @@ class Trackpad:
+         sys.exit("Trackpad interface not found")
+ 
+     # --- driver handling -------------------------------------------------
++    def interfaces(self):
++        """The trackpad interface plus the ones our control requests go to:
++        Linux only lets us address an interface that we have claimed."""
++        out = []
++        for n in (self.ifnum, self.ctrl_if, self.report_if):
++            if n not in out:
++                out.append(n)
++        return out
++
+     def grab(self):
+-        if self.dev.is_kernel_driver_active(self.ifnum):
+-            print(f"[i] unbinding kernel driver from interface {self.ifnum} "
+-                  "(trackpad pauses until we finish)")
+-            self.dev.detach_kernel_driver(self.ifnum)
+-            self.detached = True
+-        usb.util.claim_interface(self.dev, self.ifnum)
++        for n in self.interfaces():
++            if self.dev.is_kernel_driver_active(n):
++                print(f"[i] unbinding kernel driver from interface {n} "
++                      "(the trackpad pauses until we finish)")
++                self.dev.detach_kernel_driver(n)
++                self.detached.append(n)
++            usb.util.claim_interface(self.dev, n)
++            self.claimed.append(n)
+ 
+     def release(self, restore=True):
+         if restore:
+@@ -127,38 +146,44 @@ class Trackpad:
+                 self.set_wellspring(False)
+             except usb.core.USBError:
+                 pass
+-        try:
+-            usb.util.release_interface(self.dev, self.ifnum)
+-        except usb.core.USBError:
+-            pass
+-        if self.detached or restore == "force":
++        for n in self.claimed or self.interfaces():
+             try:
+-                self.dev.attach_kernel_driver(self.ifnum)
+-                print("[i] kernel trackpad driver re-attached")
++                usb.util.release_interface(self.dev, n)
++            except usb.core.USBError:
++                pass
++        reattach = self.interfaces() if restore == "force" else self.detached
++        for n in reattach:
++            try:
++                self.dev.attach_kernel_driver(n)
++                print(f"[i] kernel driver re-attached to interface {n}")
+             except usb.core.USBError as e:
+-                print(f"[!] re-attach failed ({e}); run: "
+-                      "sudo modprobe -r bcm5974 && sudo modprobe bcm5974 "
+-                      "(or bcm5974_haptic)")
++                if n == self.ifnum:
++                    print(f"[!] re-attach failed ({e}); run: "
++                          "sudo modprobe -r bcm5974 && sudo modprobe bcm5974 "
++                          "(or bcm5974_haptic)")
++        self.claimed, self.detached = [], []
+ 
+     # --- HID requests ----------------------------------------------------
+-    def get_report(self, rtype, rid, length):
++    def get_report(self, rtype, rid, length, iface=None):
++        iface = self.report_if if iface is None else iface
+         return bytes(self.dev.ctrl_transfer(RT_IN, REQ_GET_REPORT,
+-                                            (rtype << 8) | rid, self.ifnum,
++                                            (rtype << 8) | rid, iface,
+                                             length, timeout=1000))
+ 
+-    def set_report(self, rtype, rid, data):
++    def set_report(self, rtype, rid, data, iface=None):
++        iface = self.report_if if iface is None else iface
+         return self.dev.ctrl_transfer(RT_OUT, REQ_SET_REPORT,
+-                                      (rtype << 8) | rid, self.ifnum,
++                                      (rtype << 8) | rid, iface,
+                                       bytes(data), timeout=1000)
+ 
+-    def report_descriptor(self):
+-        return bytes(self.dev.ctrl_transfer(0x81, 0x06, 0x2200, self.ifnum,
++    def report_descriptor(self, iface):
++        return bytes(self.dev.ctrl_transfer(0x81, 0x06, 0x2200, iface,
+                                             4096, timeout=1000))
+ 
+     def set_wellspring(self, on):
+-        data = bytearray(self.get_report(TYPE_FEATURE, MODE_REPORT, 2))
++        data = bytearray(self.get_report(TYPE_FEATURE, MODE_REPORT, 2, self.ctrl_if))
+         data[1] = 0x01 if on else 0x00
+-        self.set_report(TYPE_FEATURE, MODE_REPORT, data)
++        self.set_report(TYPE_FEATURE, MODE_REPORT, data, self.ctrl_if)
+ 
+     def set_host_click(self, on):
+         self.set_report(TYPE_FEATURE, HOST_CLICK_REPORT,
+@@ -224,21 +249,26 @@ def cmd_info(tp, args):
+         print(f"  if{intf.bInterfaceNumber} alt{intf.bAlternateSetting} "
+               f"class {intf.bInterfaceClass} proto {intf.bInterfaceProtocol} "
+               f"[{drv}] eps: {eps}{mark}")
+-    print(f"Trackpad interface: {tp.ifnum}, interrupt OUT endpoint: "
++    print(f"Trackpad interface: {tp.ifnum}, mode-switch interface: {tp.ctrl_if}, "
++          f"report interface: {tp.report_if}, interrupt OUT endpoint: "
+           f"{hex(tp.out_ep) if tp.out_ep else 'none'}")
+ 
+     tp.grab()
+     try:
+-        try:
+-            desc = tp.report_descriptor()
+-            print(f"\nHID report descriptor ({len(desc)} bytes):\n  {hexs(desc)}")
+-            reports = parse_hid_descriptor(desc)
++        reports = {}
++        for n in tp.interfaces():
++            try:
++                desc = tp.report_descriptor(n)
++            except usb.core.USBError as e:
++                print(f"[!] could not read the HID report descriptor of interface {n}: {e}")
++                continue
++            print(f"\nInterface {n}: HID report descriptor ({len(desc)} bytes):\n  {hexs(desc)}")
++            found = parse_hid_descriptor(desc)
+             print("Reports declared:")
+-            for (kind, rid), bits in sorted(reports.items(), key=lambda x: (x[0][1], x[0][0])):
++            for (kind, rid), bits in sorted(found.items(), key=lambda x: (x[0][1], x[0][0])):
+                 print(f"  {kind:7s} id 0x{rid:02x}  {bits // 8} bytes")
+-        except usb.core.USBError as e:
+-            reports = {}
+-            print(f"[!] could not read HID report descriptor: {e}")
++                if n == tp.report_if:
++                    reports[(kind, rid)] = bits
+ 
+         ids = sorted({rid for (kind, rid) in reports if kind == "Feature"} |
+                      {MODE_REPORT, HOST_CLICK_REPORT})
+@@ -281,7 +311,7 @@ def decode(data):
+     raw_n = (len(data) - TP_HEADER) // TP_FSIZE
+     for i in range(raw_n):
+         off = TP_HEADER + TP_DELTA + i * TP_FSIZE
+-        if off + TP_FSIZE > len(data):
++        if off + F_STRUCT > len(data):
+             break
+         touch_major = struct.unpack_from("<h", data, off + F_TOUCH_MAJOR)[0]
+         if touch_major == 0:
+@@ -363,15 +393,17 @@ def cmd_buzz(tp, args):
+ 
+ 
+ def cmd_restore(tp, args):
+-    try:
+-        if tp.dev.is_kernel_driver_active(tp.ifnum):
+-            tp.dev.detach_kernel_driver(tp.ifnum)
+-    except usb.core.USBError:
+-        pass
+-    try:
+-        usb.util.claim_interface(tp.dev, tp.ifnum)
+-    except usb.core.USBError:
+-        pass
++    for n in tp.interfaces():
++        try:
++            if tp.dev.is_kernel_driver_active(n):
++                tp.dev.detach_kernel_driver(n)
++        except usb.core.USBError:
++            pass
++        try:
++            usb.util.claim_interface(tp.dev, n)
++            tp.claimed.append(n)
++        except usb.core.USBError:
++            pass
+     tp.release(restore="force")
+ 
+ 
+@@ -379,6 +411,8 @@ def main():
+     ap = argparse.ArgumentParser(description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+     ap.add_argument("--pid", type=num, help="override USB product id")
++    ap.add_argument("--report-iface", type=int,
++                    help="interface for the host-click / pulse reports (default: 2)")
+     sub = ap.add_subparsers(dest="cmd", required=True)
+     sub.add_parser("info")
+     w = sub.add_parser("watch")
+@@ -400,7 +434,7 @@ def main():
+     sub.add_parser("restore")
+     args = ap.parse_args()
+ 
+-    tp = Trackpad(args.pid)
++    tp = Trackpad(args.pid, args.report_iface)
+     {"info": cmd_info, "watch": cmd_watch, "buzz": cmd_buzz,
+      "restore": cmd_restore}[args.cmd](tp, args)
+ 
+diff --git a/test/README.md b/test/README.md
+new file mode 100644
+index 0000000..3f1bd68
+--- /dev/null
++++ b/test/README.md
+@@ -0,0 +1,31 @@
++# Test without the MacBook
++
++`fake_trackpad.py` pretends to be the MacBookPro12,1 trackpad (05ac:0273)
++through the kernel's raw-gadget interface and a virtual USB controller
++(dummy_hcd). `run_test.py` then checks the whole driver: the hand-over from
++bcm5974, the mode switch, finger positions, clicks and pulses in every
++`haptic_mode`, the pressure threshold, invalid values, unbind/rebind and the
++kernel log. `fallback.sh` checks that the trackpad stays with bcm5974 when
++bcm5974_haptic is missing.
++
++Ubuntu does not build dummy_hcd, so build it from the kernel source with
++`dummy_hcd-ep3-int.patch` (gives it an interrupt IN endpoint at 0x83). Then,
++as root, in a VM (not on the MacBook):
++
++```bash
++modprobe udc_core && insmod dummy_hcd.ko && modprobe raw_gadget
++```
++
++```bash
++cp bcm5974_haptic.ko /lib/modules/$(uname -r)/updates/ && depmod -a
++```
++
++```bash
++make -C .. install-files && udevadm control --reload
++```
++
++```bash
++python3 run_test.py && sh fallback.sh
++```
++
++Result on Ubuntu 26.04's 7.0.0-44 kernel: 27/27, and 3/3 for the fallback.
+diff --git a/test/dummy_hcd-ep3-int.patch b/test/dummy_hcd-ep3-int.patch
+new file mode 100644
+index 0000000..0efe687
+--- /dev/null
++++ b/test/dummy_hcd-ep3-int.patch
+@@ -0,0 +1,18 @@
++--- a/drivers/usb/gadget/udc/dummy_hcd.c
+++++ b/drivers/usb/gadget/udc/dummy_hcd.c
++@@ -177,12 +177,9 @@
++ 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
++ 	EP_INFO("ep2out-bulk",
++ 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
++-/*
++-	EP_INFO("ep3in-iso",
++-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
++-	EP_INFO("ep4out-iso",
++-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
++-*/
+++	/* test rig: an interrupt IN endpoint at 0x83, like Apple trackpads */
+++	EP_INFO("ep3in-int",
+++		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
++ 	EP_INFO("ep5in-int",
++ 		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
++ 	EP_INFO("ep6in-bulk",
+diff --git a/test/fake_trackpad.py b/test/fake_trackpad.py
+new file mode 100755
+index 0000000..d6a0817
+--- /dev/null
++++ b/test/fake_trackpad.py
+@@ -0,0 +1,191 @@
++#!/usr/bin/env python3
++"""Pretend to be the MacBookPro12,1 trackpad (05ac:0273) through raw-gadget +
++dummy_hcd, so bcm5974_haptic can be tested without the laptop.
++
++  - answers the enumeration requests
++  - keeps the wellspring mode report (feature 0x02) like the real device
++  - logs every class request (mode switch, host-click 0x21, pulse 0x53)
++  - sends trackpad frames on interrupt endpoint 0x83 when told to
++
++Commands, one per line, on the FIFO /tmp/tp.fifo:
++  frame BUTTON PRESSURE X Y     one finger
++  empty BUTTON                  no finger
++  quit
++The log (/tmp/tp.log) has one JSON object per line.
++"""
++import fcntl
++import json
++import os
++import struct
++import sys
++import threading
++import time
++
++INIT, RUN, EVENT_FETCH = 0x41015500, 0x00005501, 0x80085502
++EP0_WRITE, EP0_READ, EP_ENABLE = 0x40085503, 0xc0085504, 0x40095505
++EP_WRITE, CONFIGURE, VBUS_DRAW, EP0_STALL = 0x40085507, 0x00005509, 0x4004550a, 0x0000550c
++EV_CONNECT, EV_CONTROL, EV_RESET, EV_DISCONNECT = 1, 2, 5, 6
++
++LOG = open(sys.argv[1] if len(sys.argv) > 1 else "/tmp/tp.log", "a", buffering=1)
++FIFO = "/tmp/tp.fifo"
++
++
++def log(**kw):
++    kw["t"] = round(time.time(), 3)
++    LOG.write(json.dumps(kw) + "\n")
++
++
++DEVICE = bytes([18, 1, 0x00, 0x02, 0, 0, 0, 64]) + struct.pack("<HHH", 0x05AC, 0x0273, 0x0622) + bytes([1, 2, 0, 1])
++QUALIFIER = bytes([10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0])
++MOUSE_RD = bytes([0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01,
++                  0x29, 0x01, 0x15, 0x00, 0x25, 0x01, 0x95, 0x01, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
++                  0x75, 0x07, 0x81, 0x01, 0xC0, 0xC0])
++EP83 = bytes([7, 5, 0x83, 0x03]) + struct.pack("<H", 512) + bytes([1])
++EP81 = bytes([7, 5, 0x81, 0x03]) + struct.pack("<H", 8) + bytes([8])
++IF0 = bytes([9, 4, 0, 0, 1, 0xFF, 0, 0, 0]) + EP81                 # "keyboard": vendor class here
++IF1 = (bytes([9, 4, 1, 0, 1, 0x03, 0x00, 0x02, 0]) +                 # the trackpad: HID, mouse protocol
++       bytes([9, 0x21, 0x11, 0x01, 0, 1, 0x22]) + struct.pack("<H", len(MOUSE_RD)) + EP83)
++IF2 = bytes([9, 4, 2, 0, 0, 0xFF, 0, 0, 0])                          # control interface (mode report)
++_body = IF0 + IF1 + IF2
++CONFIG = bytes([9, 2]) + struct.pack("<H", 9 + len(_body)) + bytes([3, 1, 0, 0xA0, 250]) + _body
++STRINGS = {1: "Apple Inc.", 2: "Apple Internal Keyboard / Trackpad"}
++
++state = {"mode": 0x00, "host_click": None, "ep": None, "configured": threading.Event()}
++fd = os.open("/dev/raw-gadget", os.O_RDWR)
++
++
++def ep0_write(data):
++    fcntl.ioctl(fd, EP0_WRITE, struct.pack("<HHI", 0, 0, len(data)) + data)
++
++
++def ep0_read(n):
++    buf = bytearray(struct.pack("<HHI", 0, 0, n) + bytes(n))
++    got = fcntl.ioctl(fd, EP0_READ, buf, True)
++    return bytes(buf[8:8 + max(got, 0)])
++
++
++def stall():
++    try:
++        fcntl.ioctl(fd, EP0_STALL)
++    except OSError:
++        pass
++
++
++def control(setup):
++    rt, req, val, idx, length = struct.unpack("<BBHHH", setup)
++    typ = (rt >> 5) & 3
++    if typ == 0:                                         # standard
++        if req == 6 and rt & 0x80:
++            dt, di = val >> 8, val & 0xFF
++            if dt == 1:
++                return ep0_write(DEVICE[:length])
++            if dt == 2:
++                return ep0_write(CONFIG[:length])
++            if dt == 6:
++                return ep0_write(QUALIFIER[:length])
++            if dt == 3:
++                if di == 0:
++                    return ep0_write(bytes([4, 3, 0x09, 0x04])[:length])
++                s = STRINGS.get(di)
++                if s:
++                    d = s.encode("utf-16-le")
++                    return ep0_write((bytes([2 + len(d), 3]) + d)[:length])
++            if dt == 0x22:
++                return ep0_write(MOUSE_RD[:length])
++            return stall()
++        if req == 9:                                     # SET_CONFIGURATION
++            if state["ep"] is None:
++                state["ep"] = fcntl.ioctl(fd, EP_ENABLE, bytearray(EP83 + bytes(2)), True)
++                log(ev="ep_enabled", handle=state["ep"])
++            fcntl.ioctl(fd, VBUS_DRAW, struct.pack("<I", 250))
++            fcntl.ioctl(fd, CONFIGURE)
++            ep0_read(0)
++            log(ev="configured")
++            state["configured"].set()
++            return
++        if req == 0 and rt & 0x80:                       # GET_STATUS
++            return ep0_write(bytes(2)[:length])
++        if not rt & 0x80:                                # SET_INTERFACE, CLEAR_FEATURE...
++            return ep0_read(0)
++        return stall()
++    if typ == 1:                                         # class (HID)
++        rtype, rid = val >> 8, val & 0xFF
++        if req == 0x01 and rt & 0x80:                    # GET_REPORT
++            log(ev="get_report", type=rtype, id=rid, iface=idx, len=length)
++            if rtype == 3 and rid == 0x02:
++                return ep0_write(bytes([0x02, state["mode"]])[:length])
++            return stall()
++        if req == 0x09 and not rt & 0x80:                # SET_REPORT
++            data = ep0_read(length)
++            log(ev="set_report", type=rtype, id=rid, iface=idx, data=data.hex())
++            if rtype == 3 and rid == 0x02 and len(data) >= 2:
++                state["mode"] = data[1]
++            if rtype == 3 and rid == 0x21 and len(data) >= 2:
++                state["host_click"] = data[1]
++            return
++        if not rt & 0x80:                                # SET_IDLE, SET_PROTOCOL
++            return ep0_read(length) if length else ep0_read(0)
++        return stall()
++    return stall()
++
++
++def frame(button, fingers):
++    hdr = bytearray(46)
++    hdr[31] = button
++    out = bytes(hdr) + bytes(2)                          # the 2-byte delta before the first finger
++    for i, (p, x, y) in enumerate(fingers):
++        f = struct.pack("<14h", 1, x, y, 0, 0, 300, 200, 16384, 400, 300, 0, 0, p, 0)
++        out += f + (bytes(2) if i < len(fingers) - 1 else b"")
++    return out[:46 + 30 * len(fingers)] if fingers else bytes(hdr)
++
++
++def ep_write(data):
++    fcntl.ioctl(fd, EP_WRITE, struct.pack("<HHI", state["ep"], 0, len(data)) + data)
++
++
++def commands():
++    if not os.path.exists(FIFO):
++        os.mkfifo(FIFO)
++    state["configured"].wait()
++    while True:
++        with open(FIFO) as f:
++            for line in f:
++                parts = line.split()
++                if not parts:
++                    continue
++                if parts[0] == "quit":
++                    log(ev="quit")
++                    os._exit(0)
++                if parts[0] == "frame":
++                    b, p, x, y = map(int, parts[1:5])
++                    data = frame(b, [(p, x, y)])
++                elif parts[0] == "empty":
++                    data = frame(int(parts[1]), [])
++                else:
++                    continue
++                try:
++                    ep_write(data)
++                    log(ev="frame_sent", cmd=line.strip(), len=len(data))
++                except OSError as e:
++                    log(ev="frame_error", cmd=line.strip(), err=str(e))
++
++
++init = bytearray(257)
++init[0:9] = b"dummy_udc"
++init[128:139] = b"dummy_udc.0"
++init[256] = 3                                            # high speed
++fcntl.ioctl(fd, INIT, bytes(init))
++fcntl.ioctl(fd, RUN)
++log(ev="running")
++threading.Thread(target=commands, daemon=True).start()
++while True:
++    buf = bytearray(struct.pack("<II", 0, 8) + bytes(8))
++    fcntl.ioctl(fd, EVENT_FETCH, buf, True)
++    etype, elen = struct.unpack_from("<II", buf)
++    if etype == EV_CONTROL:
++        try:
++            control(bytes(buf[8:16]))
++        except OSError as e:
++            log(ev="control_error", setup=bytes(buf[8:16]).hex(), err=str(e))
++    elif etype in (EV_RESET, EV_DISCONNECT, EV_CONNECT):
++        log(ev={EV_RESET: "reset", EV_DISCONNECT: "disconnect", EV_CONNECT: "connect"}[etype])
+diff --git a/test/fallback.sh b/test/fallback.sh
+new file mode 100755
+index 0000000..ac0fb9b
+--- /dev/null
++++ b/test/fallback.sh
+@@ -0,0 +1,13 @@
++#!/bin/sh
++# The haptic module missing (e.g. not built for a new kernel): the trackpad must stay with bcm5974.
++K=$(uname -r)
++pkill -f fake_trackpad; sleep 2
++modprobe -r bcm5974_haptic
++mv /lib/modules/$K/updates/bcm5974_haptic.ko /tmp/bcm5974_haptic.ko.away && depmod -a
++python3 fake_trackpad.py /tmp/tp2.log & sleep 8
++if ls /sys/bus/usb/drivers/bcm5974/*:1.1 >/dev/null 2>&1; then echo "PASS  module missing -> trackpad stays with bcm5974"
++else echo "FAIL  module missing -> nobody drives the trackpad"; ls /sys/bus/usb/drivers/bcm5974* ; fi
++grep -q '"id": 2' /tmp/tp2.log && echo "PASS  bcm5974 switched it on" || echo "FAIL  bcm5974 did not switch it on"
++pkill -f fake_trackpad; sleep 1
++mv /tmp/bcm5974_haptic.ko.away /lib/modules/$K/updates/bcm5974_haptic.ko && depmod -a
++dmesg | grep -E "Oops|BUG:|WARNING:|Call Trace" && echo "FAIL  kernel warnings" || echo "PASS  no kernel oops / warning"
+diff --git a/test/run_test.py b/test/run_test.py
+new file mode 100755
+index 0000000..28c7fd5
+--- /dev/null
++++ b/test/run_test.py
+@@ -0,0 +1,260 @@
++#!/usr/bin/env python3
++"""End-to-end test of bcm5974_haptic against fake_trackpad.py (run as root in the VM).
++
++Checks what the driver tells the trackpad (mode switch, host-click, pulses)
++and what it reports to Linux (fingers, BTN_LEFT) in every haptic_mode.
++"""
++import glob
++import json
++import os
++import select
++import struct
++import subprocess
++import sys
++import time
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++P = "/sys/module/bcm5974_haptic/parameters/"
++LOG = "/tmp/tp.log"
++results = []
++
++
++def check(name, ok, detail=""):
++    results.append((name, bool(ok)))
++    print("%s  %s%s" % ("PASS" if ok else "FAIL", name, ("  -- " + detail) if detail and not ok else ""))
++    sys.stdout.flush()
++
++
++def sh(cmd):
++    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
++
++
++def log_lines():
++    try:
++        with open(LOG) as f:
++            return [json.loads(x) for x in f if x.strip()]
++    except OSError:
++        return []
++
++
++def wait_for(pred, timeout=5.0):
++    end = time.time() + timeout
++    while time.time() < end:
++        v = pred()
++        if v:
++            return v
++        time.sleep(0.05)
++    return pred()
++
++
++def send(cmd):
++    with open("/tmp/tp.fifo", "w") as f:
++        f.write(cmd + "\n")
++
++
++def setparam(name, value):
++    with open(P + name, "w") as f:
++        f.write(str(value))
++
++
++# -- input device -------------------------------------------------------------
++EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
++BTN_LEFT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x110, 0x35, 0x36
++
++
++class Events:
++    def __init__(self, path):
++        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
++        self.btn = 0
++        self.x = self.y = None
++
++    def drain(self, wait=0.4):
++        end = time.time() + wait
++        got = []
++        while time.time() < end:
++            r, _, _ = select.select([self.fd], [], [], 0.05)
++            if not r:
++                continue
++            try:
++                data = os.read(self.fd, 24 * 64)
++            except BlockingIOError:
++                continue
++            for i in range(0, len(data), 24):
++                _s, _u, typ, code, val = struct.unpack("llHHi", data[i:i + 24])
++                got.append((typ, code, val))
++                if typ == EV_KEY and code == BTN_LEFT:
++                    self.btn = val
++                if typ == EV_ABS and code == ABS_MT_POSITION_X:
++                    self.x = val
++                if typ == EV_ABS and code == ABS_MT_POSITION_Y:
++                    self.y = val
++        return got
++
++    def close(self):
++        os.close(self.fd)
++
++
++def find_event_dev():
++    for d in glob.glob("/sys/class/input/event*"):
++        try:
++            name = open(d + "/device/name").read().strip()
++        except OSError:
++            continue
++        if name == "bcm5974":
++            return "/dev/input/" + os.path.basename(d)
++    return None
++
++
++def bound_driver():
++    for drv in ("bcm5974_haptic", "bcm5974"):
++        for p in glob.glob("/sys/bus/usb/drivers/%s/*:1.1" % drv):
++            return drv
++    return None
++
++
++def since(n):
++    return log_lines()[n:]
++
++
++def pulses(entries):
++    return [e for e in entries if e["ev"] == "set_report" and e["id"] == 0x53]
++
++
++def hostclick(entries):
++    return [e for e in entries if e["ev"] == "set_report" and e["id"] == 0x21]
++
++
++# -- go -------------------------------------------------------------------------
++mode = sys.argv[1] if len(sys.argv) > 1 else "direct"
++if os.path.exists(LOG):
++    os.remove(LOG)
++emu = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_trackpad.py"), LOG])
++check("fake trackpad enumerated", wait_for(lambda: any(e["ev"] == "configured" for e in log_lines()), 15))
++check("input device 'bcm5974' appears", wait_for(find_event_dev, 10))
++drv = wait_for(bound_driver, 10)
++check("trackpad interface bound to bcm5974_haptic (%s)" % mode, drv == "bcm5974_haptic", "bound: %s" % drv)
++
++# start from the module defaults (it stays loaded between runs)
++for k, val in (("haptic_mode", 0), ("down_param", 0x170606), ("up_param", 0x140000),
++               ("click_pressure", 0), ("release_pressure", 0)):
++    setparam(k, val)
++time.sleep(0.3)
++n = len(log_lines())
++ev = Events(find_event_dev())
++time.sleep(0.5)
++opened = since(n)
++mode_sw = [e for e in opened if e["ev"] == "set_report" and e["id"] == 0x02]
++check("opening switches the trackpad to wellspring mode", mode_sw and mode_sw[-1]["data"] == "0201",
++      str(mode_sw))
++check("mode switch goes to interface 2 (like bcm5974)", mode_sw and all(e["iface"] == 2 for e in mode_sw),
++      str(mode_sw))
++check("firmware mode: no host-click request on open", not hostclick(opened), str(hostclick(opened)))
++
++# fingers
++send("frame 0 50 1000 3000")
++ev.drain()
++check("finger position reported", ev.x == 1000 and ev.y == (-203 + 6803 - 3000), "x=%s y=%s" % (ev.x, ev.y))
++
++# firmware mode clicks: button bit, no pulses
++n = len(log_lines())
++send("frame 1 150 1000 3000")
++ev.drain()
++check("firmware mode: button press -> BTN_LEFT 1", ev.btn == 1)
++send("frame 0 20 1000 3000")
++ev.drain()
++check("firmware mode: release -> BTN_LEFT 0", ev.btn == 0)
++check("firmware mode: driver sends no pulses", not pulses(since(n)))
++
++# custom mode
++n = len(log_lines())
++setparam("haptic_mode", 1)
++time.sleep(0.5)
++hc = hostclick(since(n))
++check("haptic_mode=1 turns host-click on (report 0x21 = 21 01)", hc and hc[-1]["data"] == "2101", str(hc))
++check("host-click report goes to interface 2", hc and hc[-1]["iface"] == 2, str(hc))
++
++n = len(log_lines())
++send("frame 1 150 1000 3000")
++ev.drain()
++check("custom mode: firmware button -> BTN_LEFT 1", ev.btn == 1)
++p = pulses(since(n))
++check("custom mode: press pulse sent (strength 0x17)", p and p[0]["data"][4:6] == "17" and p[0]["type"] == 2, str(p))
++n = len(log_lines())
++send("frame 0 20 1000 3000")
++ev.drain()
++p = pulses(since(n))
++check("custom mode: release -> BTN_LEFT 0 + release pulse (0x14)", ev.btn == 0 and p and p[0]["data"][4:6] == "14",
++      "btn=%s %s" % (ev.btn, p))
++
++# pressure threshold
++setparam("down_param", 0x3f0606)
++setparam("click_pressure", 100)
++n = len(log_lines())
++send("frame 0 120 1000 3000")
++ev.drain()
++check("click_pressure=100: pressure 120 clicks (no button bit needed)", ev.btn == 1)
++p = pulses(since(n))
++check("firm preset: press pulse strength 0x3f", p and p[0]["data"][4:6] == "3f", str(p))
++send("frame 0 80 1000 3000")
++ev.drain()
++check("hysteresis: still clicked at 80 (release below 75)", ev.btn == 1)
++send("frame 0 70 1000 3000")
++ev.drain()
++check("released at 70", ev.btn == 0)
++setparam("click_pressure", 0)
++
++# off
++setparam("haptic_mode", 2)
++time.sleep(0.3)
++n = len(log_lines())
++send("frame 1 150 1000 3000")
++ev.drain()
++b1 = ev.btn
++send("frame 0 20 1000 3000")
++ev.drain()
++check("haptic_mode=2: clicking still works", b1 == 1 and ev.btn == 0)
++check("haptic_mode=2: no pulses at all", not pulses(since(n)), str(pulses(since(n))))
++
++# back to factory
++n = len(log_lines())
++setparam("haptic_mode", 0)
++time.sleep(0.5)
++hc = hostclick(since(n))
++check("haptic_mode=0 turns host-click off (21 00)", hc and hc[-1]["data"] == "2100", str(hc))
++
++# invalid values are refused
++r = sh("echo 7 > %shaptic_mode" % P)
++check("haptic_mode=7 is refused", r.returncode != 0 and open(P + "haptic_mode").read().strip() == "0")
++
++# shutdown (unbind = unplug / rmmod; the X server keeps the device open, so
++# closing our own handle is not the last close): host-click off + normal mode
++setparam("haptic_mode", 1)
++time.sleep(0.4)
++ev.close()
++intf = os.path.basename(glob.glob("/sys/bus/usb/drivers/bcm5974_haptic/*:1.1")[0])
++n = len(log_lines())
++sh("echo %s > /sys/bus/usb/drivers/bcm5974_haptic/unbind" % intf)
++time.sleep(0.8)
++closed = since(n)
++check("unbinding turns host-click off", any(e["data"] == "2100" for e in hostclick(closed)), str(closed))
++check("unbinding switches back to normal mode", any(e["ev"] == "set_report" and e["id"] == 2 and e["data"] == "0200"
++                                                    for e in closed), str(closed))
++setparam("haptic_mode", 0)
++sh("echo %s > /sys/bus/usb/drivers/bcm5974_haptic/bind" % intf)
++check("binding again works", wait_for(lambda: os.path.exists("/sys/bus/usb/drivers/bcm5974_haptic/" + intf), 5)
++      and wait_for(find_event_dev, 5))
++time.sleep(0.5)
++
++# unplug while open
++ev = Events(find_event_dev())
++time.sleep(0.3)
++send("quit")
++emu.wait(timeout=5)
++sh("echo 0 > /sys/bus/platform/devices/dummy_udc.0/soft_connect 2>/dev/null")
++time.sleep(1.5)
++ev.close()
++dmesg = sh("dmesg").stdout
++check("no kernel oops / warning", not any(w in dmesg for w in ("Oops", "BUG:", "WARNING:", "Call Trace")),
++      "\n".join(l for l in dmesg.splitlines() if any(w in l for w in ("Oops", "BUG", "WARNING", "Call Trace")))[:800])
++
++print("\n%d/%d passed" % (sum(ok for _n, ok in results), len(results)))
+-- 
+2.43.0
+
