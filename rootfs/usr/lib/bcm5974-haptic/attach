@@ -1,0 +1,24 @@
+#!/bin/sh
+# bcm5974-haptic-attach INTERFACE  (run by 60-bcm5974-haptic.rules)
+# Move one trackpad interface from bcm5974 to bcm5974_haptic, if the module
+# exists for this kernel.  Otherwise leave it alone (bcm5974 keeps working).
+intf="$1"
+case "$intf" in *[!0-9:.-]*|"") exit 0 ;; esac
+[ -e "/sys/bus/usb/devices/$intf" ] || exit 0
+# a hand-over that failed once is not retried until the next boot
+# (handing it back to bcm5974 fires this rule again)
+mark="/run/bcm5974-haptic/failed-$intf"
+[ -e "$mark" ] && exit 0
+modprobe -q bcm5974_haptic 2>/dev/null || exit 0
+[ -d /sys/bus/usb/drivers/bcm5974_haptic ] || exit 0
+[ -e "/sys/bus/usb/drivers/bcm5974_haptic/$intf" ] && exit 0
+if [ -e "/sys/bus/usb/drivers/bcm5974/$intf" ]; then
+  echo "$intf" > /sys/bus/usb/drivers/bcm5974/unbind 2>/dev/null || exit 0
+fi
+if ! echo "$intf" > /sys/bus/usb/drivers/bcm5974_haptic/bind 2>/dev/null; then
+  # could not take it over: give it back to the stock driver
+  mkdir -p /run/bcm5974-haptic && : > "$mark"
+  modprobe -q bcm5974 2>/dev/null
+  echo "$intf" > /sys/bus/usb/drivers/bcm5974/bind 2>/dev/null
+fi
+exit 0

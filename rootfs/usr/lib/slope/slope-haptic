@@ -1,0 +1,30 @@
+#!/bin/sh
+# Slope: Force Touch click feedback (System Settings > Trackpad & Mouse), run
+# through pkexec (org.slope.haptic).  MacBookPro12,1 with bcm5974_haptic only.
+#   slope-haptic apply PRESET   change it now (not kept after a restart)
+#   slope-haptic save PRESET    keep it (/etc/modprobe.d/slope-haptic.conf)
+# PRESET: factory | light | medium | firm | off
+# (the two overrides are for tests; pkexec clears the environment)
+P=${SLOPE_HAPTIC_SYSFS:-/sys/module/bcm5974_haptic/parameters}
+CONF=${SLOPE_HAPTIC_CONF:-/etc/modprobe.d/slope-haptic.conf}
+case "$2" in
+  factory) mode=0; down=0x170606; up=0x140000 ;;
+  light)   mode=1; down=0x0c0303; up=0x0a0000 ;;
+  medium)  mode=1; down=0x170606; up=0x140000 ;;
+  firm)    mode=1; down=0x3f0606; up=0x351104 ;;
+  off)     mode=2; down=0x170606; up=0x140000 ;;
+  *) echo "usage: slope-haptic apply|save factory|light|medium|firm|off" >&2; exit 2 ;;
+esac
+case "$1" in
+  apply)
+    [ -d "$P" ] || { echo "bcm5974_haptic is not loaded" >&2; exit 3; }
+    echo "$down" > "$P/down_param" && echo "$up" > "$P/up_param" && echo "$mode" > "$P/haptic_mode" ;;
+  save)
+    if [ "$2" = factory ]; then
+      rm -f "$CONF"
+    else
+      printf '# Made by Slope (System Settings > Trackpad & Mouse > Click feedback)\noptions bcm5974_haptic haptic_mode=%s down_param=%s up_param=%s\n' \
+        "$mode" "$down" "$up" > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+    fi ;;
+  *) echo "usage: slope-haptic apply|save PRESET" >&2; exit 2 ;;
+esac

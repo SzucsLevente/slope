@@ -3,6 +3,8 @@
 
 # --- boot & base system -----------------------------------------------------
 linux-generic
+# builds the Force Touch trackpad driver (bcm5974-haptic) for each new kernel
+dkms
 casper
 initramfs-tools
 zstd

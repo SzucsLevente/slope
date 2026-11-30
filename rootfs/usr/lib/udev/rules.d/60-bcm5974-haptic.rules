@@ -1,0 +1,8 @@
+# Hand the MacBookPro12,1 (Early 2015) Force Touch trackpad to bcm5974_haptic.
+# Only this trackpad (05ac:0272/0273/0274, the multitouch interface) is moved;
+# every other Mac trackpad stays with bcm5974.  If bcm5974_haptic is not
+# installed for the running kernel, the trackpad simply stays with bcm5974.
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", \
+  ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="0272|0273|0274", \
+  ATTR{bInterfaceClass}=="03", ATTR{bInterfaceProtocol}=="02", \
+  DRIVER!="bcm5974_haptic", RUN+="/usr/lib/bcm5974-haptic/attach %k"

@@ -159,6 +159,14 @@ machine.
   tabs, zoom, minimize/zoom/close window, hide/quit app, volume or any command.
   Slope's own small daemon (`packages/gestures/`) reads the X server's
   touchpad gestures (XInput 2.4).
+- **Force Touch click feedback** on the MacBookPro12,1 (Early 2015, 13"):
+  System Settings → Trackpad & Mouse → Click feedback: Standard, Light, Medium,
+  Firm, or Off (silent clicking). A new feel must be confirmed with a click
+  within 15 seconds, or it goes back by itself. The driver is
+  [Haptic-Slope](https://github.com/SzucsLevente/Haptic-Slope)'s `bcm5974_haptic`
+  (`packages/bcm5974-haptic/`), built with DKMS for every kernel; only that
+  trackpad is moved to it, every other Mac trackpad keeps `bcm5974`.
+  Experimental: tested against an emulated trackpad, not yet on the laptop.
 - **New Private Window from the top bar**: browsers' "New Window" / "New Private
   Window" (and other apps' launcher actions) are in the app menu, in the File
   menu for apps without their own menus (like Firefox), and in the Dock's
@@ -297,6 +305,7 @@ packages/openbox/         patches: full-colour PNG title-bar buttons, and a fram
                           on every app even if it asks for none
 packages/keepalive/       libslope-keepalive.so: GTK apps keep running with no windows
 packages/gestures/        slope-gestures: trackpad gesture daemon (XInput 2.4)
+packages/bcm5974-haptic/  Force Touch driver for the MacBookPro12,1 trackpad (DKMS)
 tools/gen-xbm.py          regenerates the fallback (single-colour) button bitmaps
 tools/run-qemu.sh         boots the ISO in QEMU
 ```

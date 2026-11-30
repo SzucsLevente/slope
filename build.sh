@@ -196,6 +196,19 @@ cp -a "$HERE/rootfs/." "$CHROOT/"
 # the installer shows the version from VERSION too
 sed -i -E "s/^( *(short)?[vV]ersion: *).*/\1$VERSION/; s/^( *versionedName: *).*/\1Slope $VERSION \"Glacier\"/; s/^( *shortVersionedName: *).*/\1Slope $VERSION/" \
   "$CHROOT/etc/calamares/branding/slope/branding.desc"
+# Force Touch click feedback for the MacBookPro12,1 trackpad (packages/bcm5974-haptic):
+# a DKMS module, so it is rebuilt for every new kernel.  If it can't be built,
+# the trackpad simply keeps using bcm5974.
+log "Building the Force Touch trackpad driver (bcm5974-haptic)"
+HAPTIC_VER=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$HERE/packages/bcm5974-haptic/dkms.conf")
+install -d "$CHROOT/usr/src/bcm5974-haptic-$HAPTIC_VER"
+install -m 644 "$HERE"/packages/bcm5974-haptic/{bcm5974_haptic.c,Makefile,dkms.conf} \
+  "$CHROOT/usr/src/bcm5974-haptic-$HAPTIC_VER/"
+in_chroot sh -c "dkms add bcm5974-haptic/$HAPTIC_VER >/dev/null 2>&1 || true
+  for d in /lib/modules/*/build; do
+    k=\$(basename \$(dirname \$d))
+    dkms install bcm5974-haptic/$HAPTIC_VER -k \$k || echo \"bcm5974-haptic: not built for \$k\"
+  done"
 # what the App Store must never remove (Slope's own packages)
 grep -v '^\s*#' "$HERE/config/packages.txt" | grep -v '^\s*$' > "$CHROOT/usr/share/slope/core-packages.txt"
 printf '%s\n' openbox libobrender32 libobt2 picom libconfig11 >> "$CHROOT/usr/share/slope/core-packages.txt"

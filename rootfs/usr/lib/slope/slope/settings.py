@@ -777,6 +777,7 @@ class SettingsWindow(Gtk.Window):
         slider("tp_speed", "Tracking speed", -1.0, 1.0, 0.05)
         slider("tp_scroll_speed", "Scrolling speed", 5, 50, 1, invert=True)
         switch("tp_dwt", "Ignore the trackpad while typing")
+        self._haptic_section(v)
 
         v.pack_start(Gtk.Separator(), False, False, 6)
         v.pack_start(heading("Gestures"), False, False, 0)
@@ -815,6 +816,119 @@ class SettingsWindow(Gtk.Window):
         v.pack_start(heading("Mouse"), False, False, 0)
         slider("mouse_speed", "Tracking speed", -1.0, 1.0, 0.05)
         return v
+
+    def _haptic_section(self, v):
+        """Force Touch click feedback (MacBookPro12,1 with bcm5974_haptic)."""
+        from . import haptic
+        if not haptic.available():
+            return
+        import threading
+        v.pack_start(Gtk.Separator(), False, False, 6)
+        v.pack_start(heading("Force Touch"), False, False, 0)
+        cb = Gtk.ComboBoxText()
+        for pid, label in haptic.PRESETS:
+            cb.append(pid, label)
+        cur = haptic.current()
+        if cur == "custom":
+            cb.append("custom", "Custom (set with ft-haptic)")
+        cb.set_active_id(cur)
+        v.pack_start(row("Click feedback", cb), False, False, 0)
+        note = Gtk.Label(xalign=0)
+        note.set_line_wrap(True)
+        note.set_markup("<small>How the click feels. Off: the trackpad still clicks, silently. "
+                        "Standard is the trackpad's own click.</small>")
+        note.get_style_context().add_class("dim-label")
+        v.pack_start(note, False, False, 0)
+
+        # a new feel must be confirmed with a click, like a new screen
+        # resolution: if clicking stopped working, it goes back by itself
+        bar = Gtk.Box(spacing=8)
+        bar.get_style_context().add_class("slope-confirm")
+        msg = Gtk.Label(xalign=0)
+        msg.set_line_wrap(True)
+        keep = Gtk.Button(label="Keep")
+        keep.get_style_context().add_class("suggested-action")
+        back = Gtk.Button(label="Go Back")
+        bar.pack_start(msg, True, True, 0)
+        bar.pack_end(keep, False, False, 0)
+        bar.pack_end(back, False, False, 0)
+        bar.set_no_show_all(True)
+        v.pack_start(bar, False, False, 0)
+        state = {"saved": cur, "timer": None, "left": 0, "pending": None}
+
+        def in_thread(action, preset, done):
+            def work():
+                err = haptic.run(action, preset)
+                GLib.idle_add(done, err)
+            threading.Thread(target=work, daemon=True).start()
+
+        def select(pid):
+            cb.handler_block_by_func(changed)
+            cb.set_active_id(pid)
+            cb.handler_unblock_by_func(changed)
+
+        def stop_timer():
+            if state["timer"]:
+                GLib.source_remove(state["timer"])
+                state["timer"] = None
+
+        def tick():
+            state["left"] -= 1
+            if state["left"] <= 0:
+                state["timer"] = None
+                revert()
+                return False
+            msg.set_markup("Can you still click? Click <b>Keep</b> to use this feel. "
+                           "Going back in %d s." % state["left"])
+            return True
+
+        def revert(*_):
+            stop_timer()
+            bar.hide()
+            prev = state["saved"] if state["saved"] != "custom" else "factory"
+            in_thread("apply", prev, lambda err: select(prev) or False)
+
+        def kept(*_):
+            stop_timer()
+            bar.hide()
+            pid = state["pending"]
+            in_thread("save", pid, lambda err: done_saving(pid, err))
+
+        def done_saving(pid, err):
+            if err:
+                note.set_markup("<small>Couldn't keep it after a restart: %s</small>"
+                                % GLib.markup_escape_text(err))
+            else:
+                state["saved"] = pid
+            return False
+
+        def applied(pid, err):
+            if err:
+                note.set_markup("<small>Couldn't change it: %s</small>" % GLib.markup_escape_text(err))
+                select(state["saved"])
+                return False
+            if pid == "factory":             # the trackpad's own click: nothing to confirm
+                in_thread("save", pid, lambda e: done_saving(pid, e))
+                return False
+            state["pending"] = pid
+            state["left"] = 15
+            msg.set_markup("Can you still click? Click <b>Keep</b> to use this feel. Going back in 15 s.")
+            bar.set_no_show_all(False)
+            bar.show_all()
+            stop_timer()
+            state["timer"] = GLib.timeout_add_seconds(1, tick)
+            return False
+
+        def changed(w):
+            pid = w.get_active_id()
+            if pid in (None, "custom"):
+                return
+            in_thread("apply", pid, lambda err: applied(pid, err))
+
+        cb.connect("changed", changed)
+        keep.connect("clicked", kept)
+        back.connect("clicked", revert)
+        v.connect("destroy", lambda *_: stop_timer())
 
     def _network(self):
         v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
