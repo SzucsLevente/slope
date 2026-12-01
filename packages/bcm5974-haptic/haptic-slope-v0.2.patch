@@ -1,4 +1,4 @@
-From c98b2518f87f7bf97e294b45f620a94d87bd9273 Mon Sep 17 00:00:00 2001
+From 41fd02b114a574ed125edef62c5aba3bcd837042 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 30 Nov 2026 22:25:23 +0000
 Subject: [PATCH] v0.2: fix the mode switch, no global blacklist, emulator
@@ -27,15 +27,15 @@ Claude-Session: https://claude.ai/code/session_01CxxA2hd9g4mWvsYe1b39vP
  README.md                    |  40 ++++--
  bcm5974-haptic-attach        |  24 ++++
  bcm5974-haptic.conf          |  11 +-
- bcm5974_haptic.c             |  45 ++++--
+ bcm5974_haptic.c             |  52 +++++--
  dkms.conf                    |   2 +-
- ft-probe.py                  | 126 ++++++++++-------
+ ft-probe.py                  | 152 +++++++++++++-------
  test/README.md               |  31 +++++
  test/dummy_hcd-ep3-int.patch |  18 +++
  test/fake_trackpad.py        | 191 +++++++++++++++++++++++++
  test/fallback.sh             |  13 ++
  test/run_test.py             | 260 +++++++++++++++++++++++++++++++++++
- 13 files changed, 706 insertions(+), 73 deletions(-)
+ 13 files changed, 739 insertions(+), 73 deletions(-)
  create mode 100644 60-bcm5974-haptic.rules
  create mode 100755 bcm5974-haptic-attach
  create mode 100644 test/README.md
@@ -204,7 +204,7 @@ index 7333d0b..647e8c6 100644
 +#  /sys/module/bcm5974_haptic/parameters/*)
  options bcm5974_haptic haptic_mode=0
 diff --git a/bcm5974_haptic.c b/bcm5974_haptic.c
-index 9d01290..2826c3b 100644
+index 9d01290..b77bc49 100644
 --- a/bcm5974_haptic.c
 +++ b/bcm5974_haptic.c
 @@ -21,7 +21,10 @@
@@ -227,7 +227,19 @@ index 9d01290..2826c3b 100644
  
  /* ------------------------------------------------------------------ */
  /* module parameters                                                   */
-@@ -115,6 +119,11 @@ module_param(haptic_xfer, int, 0644);
+@@ -95,6 +99,11 @@ module_param(click_pressure, uint, 0644);
+ MODULE_PARM_DESC(click_pressure,
+ 	"Host-click press threshold in raw pressure units; 0 = use the firmware button bit");
+ 
++static unsigned int cur_pressure;
++module_param(cur_pressure, uint, 0444);
++MODULE_PARM_DESC(cur_pressure,
++	"Read only: the strongest finger pressure in the latest frame, to choose click_pressure by");
++
+ static unsigned int release_pressure;
+ module_param(release_pressure, uint, 0644);
+ MODULE_PARM_DESC(release_pressure,
+@@ -115,6 +124,11 @@ module_param(haptic_xfer, int, 0644);
  MODULE_PARM_DESC(haptic_xfer,
  	"How to send pulses: 0 = auto, 1 = interrupt OUT endpoint, 2 = SET_REPORT(Output)");
  
@@ -239,7 +251,7 @@ index 9d01290..2826c3b 100644
  /* ------------------------------------------------------------------ */
  /* device layout (wellspring9 / TYPE4)                                 */
  /* ------------------------------------------------------------------ */
-@@ -129,9 +138,14 @@ MODULE_PARM_DESC(haptic_xfer,
+@@ -129,9 +143,14 @@ MODULE_PARM_DESC(haptic_xfer,
  #define TP_DELTA		(1 * sizeof(__le16))
  #define TP_DATALEN		(TP_HEADER + MAX_FINGERS * TP_FSIZE)
  
@@ -255,7 +267,7 @@ index 9d01290..2826c3b 100644
  #define UM_SWITCH_IDX		1
  #define UM_SWITCH_ON		0x01
  #define UM_SWITCH_OFF		0x00
-@@ -263,7 +277,7 @@ static void set_abs(struct input_dev *input, unsigned int code,
+@@ -263,7 +282,7 @@ static void set_abs(struct input_dev *input, unsigned int code,
  	input_set_abs_params(input, code, p->min, p->max, fuzz, 0);
  }
  
@@ -264,7 +276,7 @@ index 9d01290..2826c3b 100644
  {
  	__set_bit(EV_ABS, input_dev->evbit);
  
-@@ -282,7 +296,7 @@ static void setup_events_to_report(struct input_dev *input_dev)
+@@ -282,7 +301,7 @@ static void setup_events_to_report(struct input_dev *input_dev)
  	__set_bit(BTN_LEFT, input_dev->keybit);
  	__set_bit(INPUT_PROP_BUTTONPAD, input_dev->propbit);
  
@@ -273,7 +285,7 @@ index 9d01290..2826c3b 100644
  		INPUT_MT_POINTER | INPUT_MT_DROP_UNUSED | INPUT_MT_TRACK);
  }
  
-@@ -290,6 +304,13 @@ static void setup_events_to_report(struct input_dev *input_dev)
+@@ -290,6 +309,13 @@ static void setup_events_to_report(struct input_dev *input_dev)
  /* haptics                                                             */
  /* ------------------------------------------------------------------ */
  
@@ -287,7 +299,7 @@ index 9d01290..2826c3b 100644
  static int bcm5974_set_host_click(struct bcm5974 *dev, bool on)
  {
  	int ret;
-@@ -301,7 +322,7 @@ static int bcm5974_set_host_click(struct bcm5974 *dev, bool on)
+@@ -301,7 +327,7 @@ static int bcm5974_set_host_click(struct bcm5974 *dev, bool on)
  			HID_REQ_SET_REPORT_ID,
  			USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
  			(HID_FEATURE_REPORT + 1) << 8 | HOST_CLICK_REPORT,
@@ -296,7 +308,7 @@ index 9d01290..2826c3b 100644
  	if (ret != 2) {
  		dev_warn(&dev->intf->dev, "host-click %s failed: %d\n",
  			 on ? "on" : "off", ret);
-@@ -340,7 +361,7 @@ static void bcm5974_send_pulse(struct bcm5974 *dev, bool down)
+@@ -340,7 +366,7 @@ static void bcm5974_send_pulse(struct bcm5974 *dev, bool down)
  				HID_REQ_SET_REPORT_ID,
  				USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
  				(HID_OUTPUT_REPORT + 1) << 8 | HAPTIC_REPORT,
@@ -305,7 +317,16 @@ index 9d01290..2826c3b 100644
  	}
  
  	if (ret < 0)
-@@ -520,7 +541,7 @@ static int bcm5974_wellspring_mode(struct bcm5974 *dev, bool on)
+@@ -473,6 +499,8 @@ static int report_tp_state(struct bcm5974 *dev, int size)
+ 		dev->index[n++] = f;
+ 	}
+ 
++	WRITE_ONCE(cur_pressure, max_p);
++
+ 	input_mt_assign_slots(input, dev->slots, dev->pos, n, 0);
+ 
+ 	for (i = 0; i < n; i++)
+@@ -520,7 +548,7 @@ static int bcm5974_wellspring_mode(struct bcm5974 *dev, bool on)
  	size = usb_control_msg(dev->udev, usb_rcvctrlpipe(dev->udev, 0),
  			HID_REQ_GET_REPORT_ID,
  			USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
@@ -314,7 +335,7 @@ index 9d01290..2826c3b 100644
  	if (size != UM_SIZE) {
  		dev_err(&dev->intf->dev, "could not read from device\n");
  		retval = -EIO;
-@@ -532,7 +553,7 @@ static int bcm5974_wellspring_mode(struct bcm5974 *dev, bool on)
+@@ -532,7 +560,7 @@ static int bcm5974_wellspring_mode(struct bcm5974 *dev, bool on)
  	size = usb_control_msg(dev->udev, usb_sndctrlpipe(dev->udev, 0),
  			HID_REQ_SET_REPORT_ID,
  			USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
@@ -323,7 +344,7 @@ index 9d01290..2826c3b 100644
  	if (size != UM_SIZE) {
  		dev_err(&dev->intf->dev, "could not write to device\n");
  		retval = -EIO;
-@@ -768,7 +789,9 @@ static int bcm5974_probe(struct usb_interface *iface,
+@@ -768,7 +796,9 @@ static int bcm5974_probe(struct usb_interface *iface,
  	input_dev->open = bcm5974_open;
  	input_dev->close = bcm5974_close;
  
@@ -334,7 +355,7 @@ index 9d01290..2826c3b 100644
  
  	usb_set_intfdata(iface, dev);
  
-@@ -781,8 +804,8 @@ static int bcm5974_probe(struct usb_interface *iface,
+@@ -781,8 +811,8 @@ static int bcm5974_probe(struct usb_interface *iface,
  	mutex_unlock(&bcm5974_devices_lock);
  
  	dev_info(&iface->dev,
@@ -357,7 +378,7 @@ index 2e7c215..480c94a 100644
  DEST_MODULE_LOCATION[0]="/extra"
  MAKE[0]="make KVER=${kernelver}"
 diff --git a/ft-probe.py b/ft-probe.py
-index ab3315e..7ee9498 100755
+index ab3315e..07860cb 100755
 --- a/ft-probe.py
 +++ b/ft-probe.py
 @@ -54,6 +54,10 @@ TP_BUTTON = 31
@@ -439,15 +460,15 @@ index ab3315e..7ee9498 100755
 -            pass
 -        if self.detached or restore == "force":
 +        for n in self.claimed or self.interfaces():
-             try:
--                self.dev.attach_kernel_driver(self.ifnum)
--                print("[i] kernel trackpad driver re-attached")
++            try:
 +                usb.util.release_interface(self.dev, n)
 +            except usb.core.USBError:
 +                pass
 +        reattach = self.interfaces() if restore == "force" else self.detached
 +        for n in reattach:
-+            try:
+             try:
+-                self.dev.attach_kernel_driver(self.ifnum)
+-                print("[i] kernel trackpad driver re-attached")
 +                self.dev.attach_kernel_driver(n)
 +                print(f"[i] kernel driver re-attached to interface {n}")
              except usb.core.USBError as e:
@@ -492,7 +513,33 @@ index ab3315e..7ee9498 100755
  
      def set_host_click(self, on):
          self.set_report(TYPE_FEATURE, HOST_CLICK_REPORT,
-@@ -224,21 +249,26 @@ def cmd_info(tp, args):
+@@ -206,6 +231,25 @@ def parse_hid_descriptor(desc):
+     return reports
+ 
+ 
++def sysfs_descriptors(tp):
++    """{interface: HID report descriptor} for the interfaces the kernel's HID
++    driver holds (keyboard...): read from sysfs, nothing is unbound."""
++    import glob
++    import os
++    out = {}
++    bus, ports = tp.dev.bus, ".".join(str(p) for p in (tp.dev.port_numbers or ()))
++    for n in (i.bInterfaceNumber for i in tp.cfg):
++        for path in glob.glob(f"/sys/bus/usb/devices/{bus}-{ports}:1.{n}/*:05AC:*/report_descriptor"):
++            try:
++                with open(path, "rb") as f:
++                    out[n] = f.read()
++            except OSError:
++                pass
++            if os.path.exists(path):
++                break
++    return out
++
++
+ def cmd_info(tp, args):
+     d = tp.dev
+     print(f"Device 05ac:{d.idProduct:04x}  bcdDevice {d.bcdDevice:04x}")
+@@ -224,21 +268,33 @@ def cmd_info(tp, args):
          print(f"  if{intf.bInterfaceNumber} alt{intf.bAlternateSetting} "
                f"class {intf.bInterfaceClass} proto {intf.bInterfaceProtocol} "
                f"[{drv}] eps: {eps}{mark}")
@@ -501,6 +548,13 @@ index ab3315e..7ee9498 100755
 +          f"report interface: {tp.report_if}, interrupt OUT endpoint: "
            f"{hex(tp.out_ep) if tp.out_ep else 'none'}")
  
++    for n, desc in sorted(sysfs_descriptors(tp).items()):
++        if n in tp.interfaces():
++            continue
++        print(f"\nInterface {n} (held by the HID driver): report descriptor ({len(desc)} bytes):\n  {hexs(desc)}")
++        for (kind, rid), bits in sorted(parse_hid_descriptor(desc).items(), key=lambda x: (x[0][1], x[0][0])):
++            print(f"  {kind:7s} id 0x{rid:02x}  {bits // 8} bytes")
++
      tp.grab()
      try:
 -        try:
@@ -528,7 +582,7 @@ index ab3315e..7ee9498 100755
  
          ids = sorted({rid for (kind, rid) in reports if kind == "Feature"} |
                       {MODE_REPORT, HOST_CLICK_REPORT})
-@@ -281,7 +311,7 @@ def decode(data):
+@@ -281,7 +337,7 @@ def decode(data):
      raw_n = (len(data) - TP_HEADER) // TP_FSIZE
      for i in range(raw_n):
          off = TP_HEADER + TP_DELTA + i * TP_FSIZE
@@ -537,7 +591,7 @@ index ab3315e..7ee9498 100755
              break
          touch_major = struct.unpack_from("<h", data, off + F_TOUCH_MAJOR)[0]
          if touch_major == 0:
-@@ -363,15 +393,17 @@ def cmd_buzz(tp, args):
+@@ -363,15 +419,17 @@ def cmd_buzz(tp, args):
  
  
  def cmd_restore(tp, args):
@@ -564,7 +618,7 @@ index ab3315e..7ee9498 100755
      tp.release(restore="force")
  
  
-@@ -379,6 +411,8 @@ def main():
+@@ -379,6 +437,8 @@ def main():
      ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
      ap.add_argument("--pid", type=num, help="override USB product id")
@@ -573,7 +627,7 @@ index ab3315e..7ee9498 100755
      sub = ap.add_subparsers(dest="cmd", required=True)
      sub.add_parser("info")
      w = sub.add_parser("watch")
-@@ -400,7 +434,7 @@ def main():
+@@ -400,7 +460,7 @@ def main():
      sub.add_parser("restore")
      args = ap.parse_args()
  

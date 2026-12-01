@@ -192,7 +192,12 @@ rm -rf "$CHROOT/var/cache/slope-debs"
 # 3. Slope itself
 # ---------------------------------------------------------------------------
 log "Installing the Slope desktop"
-cp -a "$HERE/rootfs/." "$CHROOT/"
+# not cp -a: that would hand Slope's files, and /etc, /usr... themselves, to
+# whoever owns the checkout (uid 1001 on the GitHub runner): a user with that
+# uid could then rewrite the root helpers.  Everything is root's.
+cp -r --preserve=mode,timestamps,links --no-preserve=ownership "$HERE/rootfs/." "$CHROOT/"
+chown -R root:root "$CHROOT/usr/lib/slope" "$CHROOT/usr/share/slope" "$CHROOT/usr/lib/bcm5974-haptic"
+chown root:root "$CHROOT" "$CHROOT/etc" "$CHROOT/usr" "$CHROOT/usr/lib" "$CHROOT/usr/share" "$CHROOT/usr/bin"
 # the installer shows the version from VERSION too
 sed -i -E "s/^( *(short)?[vV]ersion: *).*/\1$VERSION/; s/^( *versionedName: *).*/\1Slope $VERSION \"Glacier\"/; s/^( *shortVersionedName: *).*/\1Slope $VERSION/" \
   "$CHROOT/etc/calamares/branding/slope/branding.desc"
